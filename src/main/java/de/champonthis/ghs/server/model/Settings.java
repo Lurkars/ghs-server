@@ -99,6 +99,8 @@ public class Settings {
 	@Required
 	private boolean calculateStats = true;
 	@Required
+	private boolean characterAbilityCards = false;
+	@Required
 	private boolean characterAttackModifierDeck = true;
 	@Required
 	private boolean characterHandSize = false;
@@ -156,6 +158,8 @@ public class Settings {
 	private boolean fhChallenges = false;
 	@Required
 	private boolean fhChallengesApply = true;
+	@Required
+	private boolean fhChallengesReminder = true;
 	@Required
 	private boolean fhGarden = true;
 	@Required
