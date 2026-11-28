@@ -8,12 +8,10 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
-import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.RestClient;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
@@ -25,11 +23,18 @@ import com.google.gson.JsonParser;
 
 public class TestUtils {
 
-	public static void assertRevisionViaRest(String code, long expectedRevision, RestTemplate restTemplate) {
+	public static ResponseEntity<String> restGet(RestClient restClient, String uri, HttpHeaders headers) {
+		return restClient.get().uri(uri).headers(h -> h.addAll(headers)).retrieve().toEntity(String.class);
+	}
+
+	public static ResponseEntity<String> restPost(RestClient restClient, String uri, String body, HttpHeaders headers) {
+		return restClient.post().uri(uri).headers(h -> h.addAll(headers)).body(body).retrieve().toEntity(String.class);
+	}
+
+	public static void assertRevisionViaRest(String code, long expectedRevision, RestClient restClient) {
 		HttpHeaders headers = new HttpHeaders();
 		headers.set(HttpHeaders.AUTHORIZATION, code);
-		ResponseEntity<String> resp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> resp = restGet(restClient, "/game", headers);
 		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
 		assertNotNull(resp.getBody());
 		long actual = JsonParser.parseString(resp.getBody())

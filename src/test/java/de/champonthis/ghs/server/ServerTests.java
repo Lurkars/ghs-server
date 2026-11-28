@@ -3,6 +3,8 @@ package de.champonthis.ghs.server;
 import static de.champonthis.ghs.server.TestUtils.assertRevisionViaRest;
 import static de.champonthis.ghs.server.TestUtils.buildMinimalCharacter;
 import static de.champonthis.ghs.server.TestUtils.connectAndRequestGame;
+import static de.champonthis.ghs.server.TestUtils.restGet;
+import static de.champonthis.ghs.server.TestUtils.restPost;
 import static de.champonthis.ghs.server.TestUtils.sendGameUpdate;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -14,17 +16,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
-import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.RestClient;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
-import org.springframework.web.util.DefaultUriBuilderFactory;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonNull;
@@ -40,7 +39,7 @@ class ServerTests {
 	@LocalServerPort
 	private int port;
 
-	private RestTemplate restTemplate;
+	private RestClient restClient;
 
 	private StandardWebSocketClient wsClient;
 	private String wsUrl;
@@ -58,14 +57,11 @@ class ServerTests {
 		wsClient = new StandardWebSocketClient();
 		gameCode = "happy-" + UUID.randomUUID();
 
-		restTemplate = new RestTemplate();
-		restTemplate.setUriTemplateHandler(new DefaultUriBuilderFactory("http://localhost:" + port));
-		restTemplate.setErrorHandler(new org.springframework.web.client.DefaultResponseErrorHandler() {
-			@Override
-			public boolean hasError(org.springframework.http.client.ClientHttpResponse response) {
-				return false;
-			}
-		});
+		restClient = RestClient.builder()
+				.baseUrl("http://localhost:" + port)
+				.defaultStatusHandler(status -> true, (request, response) -> {
+				})
+				.build();
 	}
 
 	@AfterEach
@@ -95,7 +91,7 @@ class ServerTests {
 		}
 
 		// Use REST GET (synchronous) to verify the persisted revision
-		assertRevisionViaRest(gameCode, revision + 3, restTemplate);
+		assertRevisionViaRest(gameCode, revision + 3, restClient);
 
 		handler.session.close();
 	}
@@ -131,8 +127,7 @@ class ServerTests {
 
 		HttpHeaders headers = new HttpHeaders();
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
-		ResponseEntity<String> resp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> resp = restGet(restClient, "/game", headers);
 		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		assertNotNull(resp.getBody());
@@ -179,8 +174,7 @@ class ServerTests {
 
 		HttpHeaders headers = new HttpHeaders();
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
-		ResponseEntity<String> resp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> resp = restGet(restClient, "/game", headers);
 		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		assertNotNull(resp.getBody());
@@ -356,8 +350,7 @@ class ServerTests {
 		headers.setContentType(MediaType.APPLICATION_JSON);
 
 		// GET the current state
-		ResponseEntity<String> getResp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> getResp = restGet(restClient, "/game", headers);
 		assertThat(getResp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		assertNotNull(getResp.getBody());
@@ -367,17 +360,14 @@ class ServerTests {
 		// POST three sequential updates
 		for (int i = 1; i <= 3; i++) {
 			game.addProperty("revision", revision + i);
-			ResponseEntity<String> postResp = restTemplate.exchange(
-					"/game", HttpMethod.POST,
-					new HttpEntity<>(game.toString(), headers), String.class);
+			ResponseEntity<String> postResp = restPost(restClient, "/game", game.toString(), headers);
 			assertThat(postResp.getStatusCode())
 					.as("Sequential REST update %d should succeed", i)
 					.isEqualTo(HttpStatus.OK);
 		}
 
 		// Final GET must reflect last revision
-		ResponseEntity<String> finalGet = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> finalGet = restGet(restClient, "/game", headers);
 		assertThat(finalGet.getStatusCode()).isEqualTo(HttpStatus.OK);
 		assertNotNull(finalGet.getBody());
 		assertThat(JsonParser.parseString(finalGet.getBody())
@@ -416,8 +406,7 @@ class ServerTests {
 
 		HttpHeaders headers = new HttpHeaders();
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
-		ResponseEntity<String> resp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> resp = restGet(restClient, "/game", headers);
 		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		assertNotNull(resp.getBody());
@@ -449,8 +438,7 @@ class ServerTests {
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
 		headers.setContentType(MediaType.APPLICATION_JSON);
 
-		ResponseEntity<String> getResp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> getResp = restGet(restClient, "/game", headers);
 		assertThat(getResp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		assertNotNull(getResp.getBody());
@@ -469,13 +457,10 @@ class ServerTests {
 		game.addProperty("playerCount", playerCount);
 		game.addProperty("edition", edition);
 
-		ResponseEntity<String> postResp = restTemplate.exchange(
-				"/game", HttpMethod.POST,
-				new HttpEntity<>(game.toString(), headers), String.class);
+		ResponseEntity<String> postResp = restPost(restClient, "/game", game.toString(), headers);
 		assertThat(postResp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
-		ResponseEntity<String> finalGet = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> finalGet = restGet(restClient, "/game", headers);
 		assertThat(finalGet.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		assertNotNull(finalGet.getBody());
@@ -555,8 +540,7 @@ class ServerTests {
 		// Verify update 2 is current
 		HttpHeaders headers = new HttpHeaders();
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
-		ResponseEntity<String> afterUpdate2 = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> afterUpdate2 = restGet(restClient, "/game", headers);
 		assertThat(afterUpdate2.getStatusCode()).isEqualTo(HttpStatus.OK);
 		assertNotNull(afterUpdate2.getBody());
 		JsonObject state2 = JsonParser.parseString(afterUpdate2.getBody()).getAsJsonObject();
@@ -587,8 +571,7 @@ class ServerTests {
 		assertThat(broadcast.getAsJsonObject("payload").get("level").getAsInt()).isEqualTo(level1);
 
 		// Verify the reverted state is persisted
-		ResponseEntity<String> afterUndo = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> afterUndo = restGet(restClient, "/game", headers);
 		assertThat(afterUndo.getStatusCode()).isEqualTo(HttpStatus.OK);
 		assertNotNull(afterUndo.getBody());
 		JsonObject reverted = JsonParser.parseString(afterUndo.getBody()).getAsJsonObject();
@@ -647,8 +630,7 @@ class ServerTests {
 		// Verify undo is current
 		HttpHeaders headers = new HttpHeaders();
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
-		ResponseEntity<String> afterUndo = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> afterUndo = restGet(restClient, "/game", headers);
 		assertThat(afterUndo.getStatusCode()).isEqualTo(HttpStatus.OK);
 		assertNotNull(afterUndo.getBody());
 		JsonObject stateAfterUndo = JsonParser.parseString(afterUndo.getBody()).getAsJsonObject();
@@ -679,8 +661,7 @@ class ServerTests {
 		assertThat(broadcast.getAsJsonObject("payload").get("level").getAsInt()).isEqualTo(level1);
 
 		// Verify the restored state is persisted
-		ResponseEntity<String> afterRedo = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> afterRedo = restGet(restClient, "/game", headers);
 		assertThat(afterRedo.getStatusCode()).isEqualTo(HttpStatus.OK);
 		assertNotNull(afterRedo.getBody());
 		JsonObject restored = JsonParser.parseString(afterRedo.getBody()).getAsJsonObject();
@@ -728,8 +709,7 @@ class ServerTests {
 
 		HttpHeaders headers = new HttpHeaders();
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
-		ResponseEntity<String> resp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> resp = restGet(restClient, "/game", headers);
 		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		assertNotNull(resp.getBody());
@@ -893,7 +873,7 @@ class ServerTests {
 		JsonObject error = restricted.waitForType("error", shortTimeout);
 		assertThat(error).as("Restricted code with round=true must not get a permission error").isNull();
 
-		assertRevisionViaRest(gameCode, revision + 1, restTemplate);
+		assertRevisionViaRest(gameCode, revision + 1, restClient);
 
 		admin.session.close();
 		restricted.session.close();
@@ -912,8 +892,7 @@ class ServerTests {
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
 		headers.setContentType(MediaType.APPLICATION_JSON);
 
-		ResponseEntity<String> getResp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> getResp = restGet(restClient, "/game", headers);
 		assertThat(getResp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		assertNotNull(getResp.getBody());
@@ -922,9 +901,7 @@ class ServerTests {
 		game.addProperty("revision", revision + 1);
 		game.addProperty("round", 4);
 
-		ResponseEntity<String> postResp = restTemplate.exchange(
-				"/game?silent=true", HttpMethod.POST,
-				new HttpEntity<>(game.toString(), headers), String.class);
+		ResponseEntity<String> postResp = restPost(restClient, "/game?silent=true", game.toString(), headers);
 		assertThat(postResp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		// Listener must NOT receive a broadcast
@@ -932,7 +909,7 @@ class ServerTests {
 		assertThat(broadcast).as("silent=true must not broadcast to WS clients").isNull();
 
 		// But the update must be persisted
-		assertRevisionViaRest(gameCode, revision + 1, restTemplate);
+		assertRevisionViaRest(gameCode, revision + 1, restClient);
 
 		listener.session.close();
 	}
@@ -951,8 +928,7 @@ class ServerTests {
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
 		headers.setContentType(MediaType.APPLICATION_JSON);
 
-		ResponseEntity<String> getResp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> getResp = restGet(restClient, "/game", headers);
 		assertThat(getResp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		assertNotNull(getResp.getBody());
@@ -963,9 +939,7 @@ class ServerTests {
 		game.getAsJsonArray("characters").add(buildMinimalCharacter());
 		game.addProperty("revision", revision + 1);
 
-		ResponseEntity<String> setupResp = restTemplate.exchange(
-				"/game", HttpMethod.POST,
-				new HttpEntity<>(game.toString(), headers), String.class);
+		ResponseEntity<String> setupResp = restPost(restClient, "/game", game.toString(), headers);
 		assertThat(setupResp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		// POST initiative for player number 1
@@ -973,14 +947,11 @@ class ServerTests {
 		initiativePayload.addProperty("playerNumber", 1);
 		initiativePayload.addProperty("initiative", 25);
 
-		ResponseEntity<String> initResp = restTemplate.exchange(
-				"/game/initiative", HttpMethod.POST,
-				new HttpEntity<>(initiativePayload.toString(), headers), String.class);
+		ResponseEntity<String> initResp = restPost(restClient, "/game/initiative", initiativePayload.toString(), headers);
 		assertThat(initResp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		// Verify revision advanced and initiative was persisted
-		ResponseEntity<String> finalGet = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> finalGet = restGet(restClient, "/game", headers);
 		assertThat(finalGet.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		assertNotNull(finalGet.getBody());
@@ -1004,21 +975,17 @@ class ServerTests {
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
 		headers.setContentType(MediaType.APPLICATION_JSON);
 
-		ResponseEntity<String> getResp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> getResp = restGet(restClient, "/game", headers);
 		JsonObject game = JsonParser.parseString(getResp.getBody()).getAsJsonObject();
 		long revision = game.get("revision").getAsLong();
 
 		// Advance the server's revision
 		game.addProperty("revision", revision + 1);
-		restTemplate.exchange("/game", HttpMethod.POST,
-				new HttpEntity<>(game.toString(), headers), String.class);
+		restPost(restClient, "/game", game.toString(), headers);
 
 		// Now POST with the old (stale) revision
 		game.addProperty("revision", revision);
-		ResponseEntity<String> staleResp = restTemplate.exchange(
-				"/game", HttpMethod.POST,
-				new HttpEntity<>(game.toString(), headers), String.class);
+		ResponseEntity<String> staleResp = restPost(restClient, "/game", game.toString(), headers);
 		assertThat(staleResp.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
 	}
 
@@ -1030,9 +997,7 @@ class ServerTests {
 	void backupEndpointReturnsNotImplementedWithoutConfig() {
 		HttpHeaders headers = new HttpHeaders();
 		headers.setContentType(MediaType.APPLICATION_JSON);
-		ResponseEntity<String> resp = restTemplate.exchange(
-				"/backup/test.json", HttpMethod.POST,
-				new HttpEntity<>("{}", headers), String.class);
+		ResponseEntity<String> resp = restPost(restClient, "/backup/test.json", "{}", headers);
 		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.NOT_IMPLEMENTED);
 	}
 
@@ -1151,9 +1116,7 @@ class ServerTests {
 		command.addProperty("x", commandX);
 		command.addProperty("y", commandY);
 
-		ResponseEntity<String> resp = restTemplate.exchange(
-				"/game/command", HttpMethod.POST,
-				new HttpEntity<>(command.toString(), headers), String.class);
+		ResponseEntity<String> resp = restPost(restClient, "/game/command", command.toString(), headers);
 		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		JsonObject broadcast = listener.waitForType("remoteCommand", defaultTimeout);
@@ -1203,9 +1166,7 @@ class ServerTests {
 		JsonObject command = new JsonObject();
 		command.addProperty("id", "scroll");
 
-		ResponseEntity<String> resp = restTemplate.exchange(
-				"/game/command", HttpMethod.POST,
-				new HttpEntity<>(command.toString(), headers), String.class);
+		ResponseEntity<String> resp = restPost(restClient, "/game/command", command.toString(), headers);
 		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
 
 		admin.session.close();
@@ -1225,8 +1186,7 @@ class ServerTests {
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
 		headers.setContentType(MediaType.APPLICATION_JSON);
 
-		ResponseEntity<String> getResp = restTemplate.exchange(
-				"/game", HttpMethod.GET, new HttpEntity<>(headers), String.class);
+		ResponseEntity<String> getResp = restGet(restClient, "/game", headers);
 		assertNotNull(getResp.getBody());
 		JsonObject game = JsonParser.parseString(getResp.getBody()).getAsJsonObject();
 		long revision = game.get("revision").getAsLong();
@@ -1234,22 +1194,18 @@ class ServerTests {
 		// Add a character
 		game.getAsJsonArray("characters").add(buildMinimalCharacter());
 		game.addProperty("revision", revision + 1);
-		restTemplate.exchange("/game", HttpMethod.POST, new HttpEntity<>(game.toString(), headers), String.class);
+		restPost(restClient, "/game", game.toString(), headers);
 
 		JsonObject initiativePayload = new JsonObject();
 		initiativePayload.addProperty("playerNumber", 1);
 		initiativePayload.addProperty("initiative", 25);
 
 		// First call must succeed and advance the revision
-		ResponseEntity<String> firstResp = restTemplate.exchange(
-				"/game/initiative", HttpMethod.POST,
-				new HttpEntity<>(initiativePayload.toString(), headers), String.class);
+		ResponseEntity<String> firstResp = restPost(restClient, "/game/initiative", initiativePayload.toString(), headers);
 		assertThat(firstResp.getStatusCode()).isEqualTo(HttpStatus.OK);
 
 		// Second call with identical initiative must return 304 Not Modified
-		ResponseEntity<String> secondResp = restTemplate.exchange(
-				"/game/initiative", HttpMethod.POST,
-				new HttpEntity<>(initiativePayload.toString(), headers), String.class);
+		ResponseEntity<String> secondResp = restPost(restClient, "/game/initiative", initiativePayload.toString(), headers);
 		assertThat(secondResp.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
 	}
 }
