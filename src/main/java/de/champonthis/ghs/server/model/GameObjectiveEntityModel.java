@@ -19,8 +19,6 @@ public class GameObjectiveEntityModel {
 	private boolean active = false;
 	private boolean dormant = false;
 	@Required
-	private boolean revealed = false;
-	@Required
 	private int health;
 	@Required
 	private int maxHealth;

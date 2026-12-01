@@ -23,8 +23,6 @@ public class ScenarioFinish {
 	private String chooseUnlockCharacter;
 	private int challenges;
 	@Required
-	private LinkedList<Integer> calenderSectionManual = new LinkedList<>();
-	@Required
 	private LinkedList<Integer> calendarSectionManual = new LinkedList<>();
 	private Identifier randomItem;
 	private Integer randomItemIndex = -1;

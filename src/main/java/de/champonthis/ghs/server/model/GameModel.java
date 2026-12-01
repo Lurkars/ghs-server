@@ -100,7 +100,6 @@ public class GameModel {
 	private Boolean keepFavors = false;
 	private String eventDraw;
 	private Integer seed;
-	// Migration
-	private LinkedList<ScenarioRuleIdentifier> disgardedScenarioRules = new LinkedList<>();
+	private Integer version;
 
 }

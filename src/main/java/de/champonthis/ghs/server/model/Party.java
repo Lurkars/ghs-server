@@ -19,7 +19,6 @@ public class Party {
 	private LinkedList<Identifier> filteredItems = new LinkedList<>();
 	private String location;
 	private String notes;
-	private String achievements;
 	@Required
 	private LinkedList<String> achievementsList = new LinkedList<>();
 	private int reputation = 0;
@@ -33,7 +32,6 @@ public class Party {
 	@Required
 	private LinkedList<GameScenarioModel> manualScenarios = new LinkedList<>();
 	private boolean campaignMode = false;
-	private String globalAchievements;
 	@Required
 	private LinkedList<String> globalAchievementsList = new LinkedList<>();
 	@Required

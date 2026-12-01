@@ -46,7 +46,6 @@ public class GameSummonModel {
 	private boolean trap = false;
 	private boolean afterTurn = false;
 	private boolean afterTurnActive = false;
-	private boolean revealed = false;
 	private String thumbnail;
 	private String thumbnailUrl;
 	private boolean noThumbnail = false;

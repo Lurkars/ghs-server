@@ -164,14 +164,11 @@ public class MessageHandler extends TextWebSocketHandler {
 			try {
 				JsonObject messageObject = JsonParser.parseString(textMessage.getPayload()).getAsJsonObject();
 
-				if ((messageObject.get("password") == null || messageObject.get("password").isJsonNull())
-						&& (messageObject.get("code") == null || messageObject.get("code").isJsonNull())) {
+				if (messageObject.get("code") == null || messageObject.get("code").isJsonNull()) {
 					sendError(session, "'code' missing");
 				}
 
-				String gameCode = messageObject.has("code") && !messageObject.get("code").isJsonNull()
-						? messageObject.get("code").getAsString()
-						: messageObject.get("password").getAsString();
+				String gameCode = messageObject.get("code").getAsString();
 
 				if (!StringUtils.hasText(gameCode)) {
 					sendError(session, "empty 'game code'");
@@ -514,17 +511,12 @@ public class MessageHandler extends TextWebSocketHandler {
 								}
 
 								JsonElement payload = messageObject.get("payload");
-								if (!payload.isJsonObject()
-										|| !payload.getAsJsonObject().has("password")
-												&& !payload.getAsJsonObject().has("code")
+								if (!payload.isJsonObject() || !payload.getAsJsonObject().has("code")
 										|| !payload.getAsJsonObject().has("permissions")) {
 									sendError(session, "invalid 'payload'");
 								}
 
-								String permissionGameCode = payload.getAsJsonObject().has("code")
-										&& !payload.getAsJsonObject().get("code").isJsonNull()
-												? payload.getAsJsonObject().get("code").getAsString()
-												: payload.getAsJsonObject().get("password").getAsString();
+								String permissionGameCode = payload.getAsJsonObject().get("code").getAsString();
 
 								Long permissionGameId = manager.getGameIdByGameCode(permissionGameCode);
 
@@ -587,12 +579,6 @@ public class MessageHandler extends TextWebSocketHandler {
 								Settings settings = manager.getSettings(gameId);
 								JsonObject settingsRequestResponse = new JsonObject();
 								settingsRequestResponse.addProperty("type", "settings");
-
-								// migration
-								if (settings == null && !messageObject.has("allow-empty")) {
-									settings = new Settings();
-									manager.createSettings(settings, gameId);
-								}
 
 								if (settings != null) {
 									settingsRequestResponse.add("payload", gson.toJsonTree(settings));

@@ -17,5 +17,6 @@ public class GameScenarioModel {
 	private String custom;
 	@Required
 	private LinkedList<Integer> revealedRooms = new LinkedList<>();
+	private LinkedList<String> additionalSections = new LinkedList<>();
 
 }

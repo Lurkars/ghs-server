@@ -21,7 +21,5 @@ public class GameAttackModifierDeckModel {
 	private Integer lastVisible;
 	private String state;
 	private Boolean bb;
-	// migration
-	private LinkedList<Integer> disgarded = new LinkedList<>();
 
 }

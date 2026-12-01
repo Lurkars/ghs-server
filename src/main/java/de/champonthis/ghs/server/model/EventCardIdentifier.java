@@ -13,4 +13,6 @@ public class EventCardIdentifier {
     private int selected;
     private LinkedList<Integer> subSelections;
     private boolean scenarioApply;
+    private LinkedList<Integer> checks;
+    private boolean attack;
 }

@@ -125,15 +125,7 @@ public class Settings {
 	@Required
 	private boolean combineInteractiveAbilities = true;
 	@Required
-	private boolean combineSummonAction = true;
-	@Required
 	private boolean damageHP = false;
-	@Required
-	private boolean disabledTurnConfirmation = false;
-	@Required
-	private boolean disableSortFigures = false;
-	@Required
-	private boolean disableStandees = false;
 	@Required
 	private boolean drawRandomItem = true;
 	@Required
@@ -218,8 +210,6 @@ public class Settings {
 	@Required
 	private boolean scenarioRewards = true;
 	@Required
-	private boolean scenarioRewardsItems = true;
-	@Required
 	private boolean scenarioRooms = true;
 	@Required
 	private boolean scenarioRules = true;
@@ -256,12 +246,9 @@ public class Settings {
 	@Required
 	private boolean treasuresLoot = true;
 	@Required
-	private boolean treasuresLootItem = true;
-	@Required
-	private boolean treasuresLootScenario = true;
-	@Required
 	private boolean turnConfirmation = true;
 	@Required
 	private boolean unlockEnvelopeBuildings = true;
+	private Integer version;
 
 }
