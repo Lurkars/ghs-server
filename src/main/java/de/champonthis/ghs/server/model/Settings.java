@@ -77,6 +77,8 @@ public class Settings {
 	@Required
 	private boolean automaticUnlocking = true;
 	@Required
+	private boolean automaticWeekSections = true;
+	@Required
 	private boolean battleGoals = false;
 	@Required
 	private boolean battleGoalsCharacter = false;
@@ -188,6 +190,7 @@ public class Settings {
 	private String locale = "en";
 	@Required
 	private boolean lootDeck = true;
+	private int maxLog = 1000;
 	private int maxUndo = 50;
 	@Required
 	private boolean monsters = true;

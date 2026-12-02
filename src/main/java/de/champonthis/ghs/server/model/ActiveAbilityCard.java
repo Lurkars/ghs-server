@@ -7,5 +7,6 @@ public class ActiveAbilityCard {
 
 	private int index;
 	private boolean bottom;
+	private int slots = 0;
 
 }

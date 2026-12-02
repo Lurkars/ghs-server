@@ -24,6 +24,7 @@ public class GameMonsterModel {
 	private int lastDraw = -1;
 	@Required
 	private int ability = -1;
+	private boolean abilityVisible = false;
 	@Required
 	private LinkedList<Integer> abilities = new LinkedList<>();
 	@Required
