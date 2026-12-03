@@ -52,6 +52,9 @@ public class GameCharacterModel {
 	private ScenarioStats scenarioStats;
 	@Required
 	private int number;
+	private boolean attackModifierDeckVisible;
+	private boolean lootCardsVisible;
+	private boolean itemsVisible;
 	@Required
 	private GameAttackModifierDeckModel attackModifierDeck = new GameAttackModifierDeckModel();
 	@Required

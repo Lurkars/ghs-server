@@ -62,6 +62,10 @@ The Server is also able to serve the Client. Simply click on the "Install latest
 
 If you are running headless, just download the zip file (NOT the source code!) of the [Gloomhaven Secretariat Release](https://github.com/Lurkars/gloomhavensecretariat/releases) and extract it to the folder `<your-home-folder>/.ghs/gloomhavensecretariat`. After that GHS is accessible at `http://{your-ip}:{server-port}` (`http://localhost:8080` with default values). To automatically install the latest client on startup, edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `ghs-server.lastestClientOnStartup=true`.
 
+### External host
+
+The server detects its address in the local network to show the client urls on startup and to prefill the default client settings. If the server is reachable under another address (e.g. a host name or behind a proxy), edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `ghs-server.externalHost=<host>`. This host is then preferred.
+
 ### Running headless
 
 To run the server in headless mode, simply set the `-Djava.awt.headless=true` parameter for execution. For example `java -jar ghs-server-*.jar -Djava.awt.headless=true`.
@@ -76,13 +80,17 @@ Replace `<NEW PORT>` with the port of your choice.
 
 A public server will accept any **Game Code** and create a game for it. The **Game Code** is therefore more of an identifier for a single game than a password protection. To make a public server, edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `ghs-server.public=true`.
 
+### Limit request size
+
+By default, the size of HTTP requests (REST API and backups) is not limited. To limit it, for example on a public server, edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `ghs-server.maxRequestSize=<size>` (e.g. `10MB`). Larger requests are rejected. Websocket messages are not affected by this setting.
+
 ### Forced client ping
 
 Edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `ghs-server.ping=<value in seconds>` to enable a forced ping on all clients to the server. This can keep the connection alive in some cases, where you experience regular disconnects.
 
 ### Enable SSL
 
-If you want to connect to the server from a client using HTTPS (NOTE: this is not the case if you run your own client locally!), the websocket connection will be upgraded to wss by any modern browser. Therefore, connecting to a server on the local network is only possible if SSL is enabled. A self-signed certificate is already included (yes, including a hardcoded password visible to everyone). So to easily enable SSL, just edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `server.ssl.enabled=true`. As a self-signed certificate is used, it is untrusted by all modern browsers. To connect, just type `https://{your-ip}:{server-port}` (`https://localhost:8080` with default values) and accept the security warnings. You should then be able to connect using SSL. (This must be done for each client).
+If you want to connect to the server from a client using HTTPS (NOTE: this is not the case if you run your own client locally!), the websocket connection will be upgraded to wss by any modern browser. Therefore, connecting to a server on the local network is only possible if SSL is enabled. A self-signed certificate is already included (yes, including a hardcoded password visible to everyone). This is on purpose: it only exists to have an SSL option for a local setup out of the box. It does not protect anything, so for any setup reachable from outside your local network, use your own certificate (see below). So to easily enable SSL, just edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `server.ssl.enabled=true`. As a self-signed certificate is used, it is untrusted by all modern browsers. To connect, just type `https://{your-ip}:{server-port}` (`https://localhost:8080` with default values) and accept the security warnings. You should then be able to connect using SSL. (This must be done for each client).
 
 To serve with your own certificate, overwrite the following properties in your `application.properties` file
 
@@ -131,7 +139,7 @@ spring.datasource.password=<password>
 
 ### Use as GHS Backup Server
 
-You can also use the server component to be used as GHS Backup Server to accept game payloads and store to file system. The upload url is `http://{your-ip}:{server-port}/backup/{FILENAME}` with `POST` and requires a Token in `Authorization Header` for authorization. To enable, add the following lines to the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs`:
+You can also use the server component to be used as GHS Backup Server to accept game payloads and store to file system. The upload url is `http://{your-ip}:{server-port}/backup/{FILENAME}` with `POST` and requires a Token in `Authorization Header` for authorization. Without a configured token, all backups are rejected. To enable, add the following lines to the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs`:
 
 ```
 # replace <path-to-backup> with an accessible path to store the backup files and <token> as authorization header for authentication.

@@ -3,6 +3,9 @@ package de.champonthis.ghs.server.model;
 import java.util.HashMap;
 import java.util.Map;
 
+import com.google.gson.annotations.JsonAdapter;
+
+import de.champonthis.ghs.server.util.LootMapAdapter;
 import de.champonthis.ghs.server.util.Required;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
@@ -20,6 +23,7 @@ public class ScenarioStats extends DamageStats {
     private Integer xp;
     private Integer treasures;
     private Integer rounds;
+    @JsonAdapter(value = LootMapAdapter.class, nullSafe = false)
     @Required
     private Map<LootType, Integer> loot = new HashMap<>();
     @Required

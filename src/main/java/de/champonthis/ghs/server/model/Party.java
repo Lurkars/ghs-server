@@ -4,6 +4,9 @@ import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.Map;
 
+import com.google.gson.annotations.JsonAdapter;
+
+import de.champonthis.ghs.server.util.LootMapAdapter;
 import de.champonthis.ghs.server.util.Required;
 import lombok.Data;
 
@@ -59,6 +62,7 @@ public class Party {
 	private int weeks = 0;
 	@Required
 	private Map<Integer, LinkedList<String>> weekSections = new HashMap<>();
+	@JsonAdapter(value = LootMapAdapter.class, nullSafe = false)
 	@Required
 	private Map<LootType, Integer> loot = new HashMap<>();
 	@Required

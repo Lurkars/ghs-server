@@ -7,13 +7,18 @@ import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
 import java.io.Writer;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.net.Socket;
+import java.net.NetworkInterface;
+import java.net.SocketException;
 import java.net.URI;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -31,6 +36,8 @@ import org.springframework.util.StringUtils;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+
+import de.champonthis.ghs.server.util.GhsPaths;
 
 @Component
 public class ClientManager implements SmartInitializingSingleton {
@@ -75,13 +82,13 @@ public class ClientManager implements SmartInitializingSingleton {
 					"https://api.github.com/repos/Lurkars/gloomhavensecretariat/releases/latest").toURL()
 					.openConnection();
 			connection.setRequestMethod("GET");
-			BufferedReader in = new BufferedReader(new InputStreamReader(connection.getInputStream()));
-			String inputLine;
 			StringBuilder content = new StringBuilder();
-			while ((inputLine = in.readLine()) != null) {
-				content.append(inputLine);
+			try (BufferedReader in = new BufferedReader(new InputStreamReader(connection.getInputStream()))) {
+				String inputLine;
+				while ((inputLine = in.readLine()) != null) {
+					content.append(inputLine);
+				}
 			}
-			in.close();
 			connection.disconnect();
 
 			Pattern re = Pattern.compile(".*(https\\:\\/\\/(\\w+|\\.|\\/)+gloomhavensecretariat-v(\\w+|\\.)+\\.zip).*");
@@ -92,46 +99,50 @@ public class ClientManager implements SmartInitializingSingleton {
 				System.out.println("Download latest client from : " + matcher.group(1));
 				connection = (HttpURLConnection) URI.create(matcher.group(1)).toURL().openConnection();
 				connection.setRequestMethod("GET");
-				ZipInputStream zipIn = new ZipInputStream(connection.getInputStream());
-				ZipEntry entry = zipIn.getNextEntry();
+				File outputPath = GhsPaths.clientFolder();
+				try (ZipInputStream zipIn = new ZipInputStream(connection.getInputStream())) {
+					ZipEntry entry = zipIn.getNextEntry();
 
-				File outputPath = new File(System.getProperty("user.home"),
-						".ghs" + File.separator + "gloomhavensecretariat");
-				// clear old files
-				if (outputPath.exists()) {
-					if (outputPath.isDirectory()) {
-						FileUtils.deleteDirectory(outputPath);
-					} else {
-						outputPath.delete();
-					}
-				}
-
-				outputPath.mkdirs();
-
-				// unzip
-				while (entry != null) {
-					String filePath = outputPath.getAbsolutePath() + File.separator + entry.getName();
-					if (!entry.isDirectory()) {
-						try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(filePath))) {
-							byte[] bytesIn = new byte[4096];
-							int read = 0;
-							while ((read = zipIn.read(bytesIn)) != -1) {
-								bos.write(bytesIn, 0, read);
-							}
+					// clear old files
+					if (outputPath.exists()) {
+						if (outputPath.isDirectory()) {
+							FileUtils.deleteDirectory(outputPath);
+						} else {
+							outputPath.delete();
 						}
-					} else {
-						// if the entry is a directory, make the directory
-						File dir = new File(filePath);
-						dir.mkdirs();
 					}
-					zipIn.closeEntry();
-					entry = zipIn.getNextEntry();
+
+					outputPath.mkdirs();
+
+					// unzip
+					Path outputFolder = outputPath.toPath().toAbsolutePath().normalize();
+					while (entry != null) {
+						Path entryPath = outputFolder.resolve(entry.getName()).normalize();
+						if (!entryPath.startsWith(outputFolder)) {
+							throw new IOException("Invalid zip entry: " + entry.getName());
+						}
+						String filePath = entryPath.toString();
+						if (!entry.isDirectory()) {
+							entryPath.getParent().toFile().mkdirs();
+							try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(filePath))) {
+								byte[] bytesIn = new byte[4096];
+								int read = 0;
+								while ((read = zipIn.read(bytesIn)) != -1) {
+									bos.write(bytesIn, 0, read);
+								}
+							}
+						} else {
+							// if the entry is a directory, make the directory
+							File dir = new File(filePath);
+							dir.mkdirs();
+						}
+						zipIn.closeEntry();
+						entry = zipIn.getNextEntry();
+					}
 				}
-				zipIn.close();
 
 				if (!defaultClientSettings) {
-					File defaultSettingsFile = new File(System.getProperty("user.home"),
-							".ghs" + File.separator + "ghs-settings-default.json");
+					File defaultSettingsFile = new File(GhsPaths.ghsFolder(), "ghs-settings-default.json");
 
 					if (defaultSettingsFile.exists() && defaultSettingsFile.isFile()) {
 						Files.copy(defaultSettingsFile.toPath(),
@@ -152,8 +163,7 @@ public class ClientManager implements SmartInitializingSingleton {
 	}
 
 	public void setupDefaultClientSettings() throws IOException {
-		File clientDirectory = new File(System.getProperty("user.home"),
-				".ghs" + File.separator + "gloomhavensecretariat");
+		File clientDirectory = GhsPaths.clientFolder();
 		// check if client exists
 		if (clientDirectory.exists()) {
 			JsonObject defaultSettings = new JsonObject();
@@ -222,31 +232,58 @@ public class ClientManager implements SmartInitializingSingleton {
 		return "http://" + host + ":" + port + "/index.html";
 	}
 
+	// configured host first (preferred for the default client settings), then the local network addresses,
+	// whether the client is reachable is checked per host
 	public List<String> getHosts() {
-		LinkedList<String> hosts = new LinkedList<>();
-
-		if (StringUtils.hasText(externalHost)) {
-			hosts.push(externalHost);
+		List<String> hosts = new LinkedList<>();
+		addHost(hosts, externalHost);
+		addHost(hosts, defaultRouteAddress());
+		for (String address : localNetworkAddresses()) {
+			addHost(hosts, address);
 		}
+		addHost(hosts, "localhost");
+		return hosts;
+	}
 
-		hosts.push("localhost");
+	private void addHost(List<String> hosts, String host) {
+		if (StringUtils.hasText(host) && !hosts.contains(host)) {
+			hosts.add(host);
+		}
+	}
+
+	// address of the interface with the default route (not docker or vpn bridges), a udp connect only reads the
+	// routing table and sends no packets
+	private String defaultRouteAddress() {
+		try (DatagramSocket socket = new DatagramSocket()) {
+			socket.connect(InetAddress.getByAddress(new byte[] { 1, 1, 1, 1 }), 9);
+			InetAddress address = socket.getLocalAddress();
+			if (address instanceof Inet4Address && address.isSiteLocalAddress()) {
+				return address.getHostAddress();
+			}
+		} catch (IOException | UncheckedIOException e) {
+			// no default route, only the interface addresses are used
+		}
+		return null;
+	}
+
+	// IPv4 addresses of the active network interfaces in the local network, read without any connection
+	private List<String> localNetworkAddresses() {
+		List<String> addresses = new LinkedList<>();
 		try {
-			InetAddress localhost = InetAddress.getLocalHost();
-			Socket socket = new Socket();
-			socket.connect(new InetSocketAddress(localhost, port));
-			hosts.push(socket.getLocalAddress().getHostAddress());
-			socket.close();
-
-			socket = new Socket();
-			socket.connect(new InetSocketAddress("champonthis.de", 443));
-			hosts.push(socket.getLocalAddress().getHostAddress());
-			socket.close();
-
-		} catch (IOException e) {
+			for (NetworkInterface networkInterface : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+				if (!networkInterface.isUp() || networkInterface.isLoopback() || networkInterface.isVirtual()) {
+					continue;
+				}
+				for (InetAddress address : Collections.list(networkInterface.getInetAddresses())) {
+					if (address instanceof Inet4Address && address.isSiteLocalAddress()) {
+						addresses.add(address.getHostAddress());
+					}
+				}
+			}
+		} catch (SocketException e) {
 			e.printStackTrace();
 		}
-
-		return hosts;
+		return addresses;
 	}
 
 	@EventListener

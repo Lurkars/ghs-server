@@ -13,11 +13,10 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.context.annotation.PropertySource;
 import org.springframework.context.support.PropertySourcesPlaceholderConfigurer;
 import org.springframework.core.io.FileSystemResource;
-import org.springframework.scheduling.annotation.EnableScheduling;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+
+import de.champonthis.ghs.server.util.GhsPaths;
 
 @SpringBootApplication
-@EnableScheduling
 @PropertySource("classpath:default.properties")
 @PropertySource(value = "file:///${user.home}/.ghs/application.properties", ignoreResourceNotFound = true)
 public class Application {
@@ -33,15 +32,14 @@ public class Application {
 	@Bean
 	@Profile("!test")
 	public PropertySourcesPlaceholderConfigurer propertySourcesPlaceholderConfigurer() {
-		File ghsFolder = new File(System.getProperty("user.home"), ".ghs");
+		File ghsFolder = GhsPaths.ghsFolder();
 		if (!ghsFolder.exists()) {
 			ghsFolder.mkdirs();
 		} else if (ghsFolder.isFile()) {
 			System.err.println("ghs folder is file!");
 		}
 
-		File propertiesFile = new File(System.getProperty("user.home"),
-				".ghs" + File.separator + "application.properties");
+		File propertiesFile = new File(GhsPaths.ghsFolder(), "application.properties");
 
 		migrateToUserDir(propertiesFile);
 
@@ -60,13 +58,6 @@ public class Application {
 		return properties;
 	}
 
-	@Bean
-	public ThreadPoolTaskScheduler threadPoolTaskScheduler() {
-		ThreadPoolTaskScheduler threadPoolTaskScheduler = new ThreadPoolTaskScheduler();
-		threadPoolTaskScheduler.setPoolSize(1);
-		threadPoolTaskScheduler.setThreadNamePrefix("ThreadPoolTaskScheduler");
-		return threadPoolTaskScheduler;
-	}
 
 	private void migrateToUserDir(File propertiesFile) {
 		File oldPropertiesFile = new File("application.properties");

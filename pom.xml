@@ -11,8 +11,9 @@
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 		<java.version>17</java.version>
 		<image.name>gloomhavensecretariat/ghs-server</image.name>
-		<jib-maven-plugin.version>3.5.2</jib-maven-plugin.version>
-		<revision>1.2.0</revision>
+		<jib-maven-plugin.version>3.5.3</jib-maven-plugin.version>
+		<tomcat.version>11.0.29</tomcat.version>
+		<revision>1.3.0</revision>
 	</properties>
 
 	<parent>
@@ -180,7 +181,7 @@
 						</executions>
 						<configuration>
 							<from>
-								<image>eclipse-temurin:24-jre-alpine</image>
+								<image>eclipse-temurin:25-jre-alpine</image>
 							</from>
 							<to>
 								<image>${image.name}</image>
@@ -254,7 +255,7 @@
 						</executions>
 						<configuration>
 							<from>
-								<image>eclipse-temurin:24-jre-alpine</image>
+								<image>eclipse-temurin:25-jre-alpine</image>
 							</from>
 							<to>
 								<image>${image.name}</image>
@@ -328,7 +329,7 @@
 						</executions>
 						<configuration>
 							<from>
-								<image>eclipse-temurin:24-jre-alpine</image>
+								<image>eclipse-temurin:25-jre-alpine</image>
 							</from>
 							<to>
 								<image>${image.name}</image>
@@ -346,14 +347,8 @@
 			</build>
 		</profile>
 		<profile>
-			<id>melody</id>
+			<id>monitoring</id>
 			<dependencies>
-				<dependency>
-					<groupId>net.bull.javamelody</groupId>
-					<artifactId>javamelody-spring-boot-starter</artifactId>
-					<version>2.6.0</version>
-				</dependency>
-
 				<dependency>
 					<groupId>org.springframework.boot</groupId>
 					<artifactId>spring-boot-starter-actuator</artifactId>

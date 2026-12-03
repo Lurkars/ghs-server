@@ -5,18 +5,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import org.junit.jupiter.api.Test;
 
 import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import de.champonthis.ghs.server.model.CharacterProgress;
 import de.champonthis.ghs.server.model.RpgPowerState;
+import de.champonthis.ghs.server.util.GsonConfig;
 
 class CharacterProgressRpgTests {
 
-	private final Gson gson = new GsonBuilder()
-			.registerTypeAdapter(CharacterProgress.class, new CharacterProgressDeserializer())
-			.registerTypeAdapter(CharacterProgress.class, new CharacterProgressSerializer()).create();
+	private final Gson gson = new GsonConfig().gson();
 
 	@Test
 	void roundTripsRpgProgress() {

@@ -9,7 +9,9 @@ import static de.champonthis.ghs.server.TestUtils.sendGameUpdate;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
+import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,6 +33,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import de.champonthis.ghs.server.TestUtils.TestHandler;
+import de.champonthis.ghs.server.businesslogic.Manager;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("test")
@@ -334,8 +337,6 @@ class ServerTests {
 
 	/**
 	 * The REST API path: POST /game with incrementing revisions must be accepted.
-	 * This verifies the @Version change doesn't disrupt normal sequential writes
-	 * where each client always reads-then-writes without concurrent contention.
 	 */
 	@Test
 	void restSequentialUpdatesAreAccepted() throws Exception {
@@ -471,6 +472,30 @@ class ServerTests {
 		assertThat(persisted.get("solo").getAsBoolean()).isEqualTo(solo);
 		assertThat(persisted.get("playerCount").getAsInt()).isEqualTo(playerCount);
 		assertThat(persisted.get("edition").getAsString()).isEqualTo(edition);
+	}
+
+	/**
+	 * Message types are parsed independent of the default locale (turkish upper
+	 * case of "i" is "İ").
+	 */
+	@Test
+	void pingWorksWithTurkishLocale() throws Exception {
+		Locale defaultLocale = Locale.getDefault();
+		try {
+			Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+			TestHandler handler = connectAndRequestGame(gameCode, wsClient, wsUrl);
+			handler.waitForType("game", defaultTimeout);
+
+			JsonObject ping = new JsonObject();
+			ping.addProperty("type", "ping");
+			ping.addProperty("code", gameCode);
+			handler.session.sendMessage(new TextMessage(ping.toString()));
+
+			assertThat(handler.waitForType("ping", defaultTimeout)).isNotNull();
+			handler.session.close();
+		} finally {
+			Locale.setDefault(defaultLocale);
+		}
 	}
 
 	/**
@@ -1207,5 +1232,283 @@ class ServerTests {
 		// Second call with identical initiative must return 304 Not Modified
 		ResponseEntity<String> secondResp = restPost(restClient, "/game/initiative", initiativePayload.toString(), headers);
 		assertThat(secondResp.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+	}
+
+	private static boolean serverFlag(JsonObject message) {
+		assertThat(message).isNotNull();
+		return message.getAsJsonObject("payload").get("server").getAsBoolean();
+	}
+
+	/**
+	 * Only the first session of a game is the server session, every broadcast
+	 * (WS update, same revision update, REST update and REST initiative) must
+	 * set the server flag for each recipient.
+	 */
+	@Test
+	void serverFlagIsOnlySentToFirstSession() throws Exception {
+		TestHandler clientA = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject gameA = clientA.waitForType("game", defaultTimeout);
+		assertThat(serverFlag(gameA)).isTrue();
+		TestHandler clientB = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		assertThat(serverFlag(clientB.waitForType("game", defaultTimeout))).isFalse();
+		TestHandler clientC = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		assertThat(serverFlag(clientC.waitForType("game", defaultTimeout))).isFalse();
+
+		JsonObject payload = gameA.getAsJsonObject("payload").deepCopy();
+		long revision = payload.get("revision").getAsLong();
+		payload.getAsJsonArray("characters").add(buildMinimalCharacter());
+
+		// WS update
+		payload.addProperty("revision", revision + 1);
+		sendGameUpdate(clientC.session, gameCode, payload);
+		assertThat(serverFlag(clientA.waitForType("game", defaultTimeout))).isTrue();
+		assertThat(serverFlag(clientB.waitForType("game", defaultTimeout))).isFalse();
+
+		// same revision update
+		sendGameUpdate(clientC.session, gameCode, payload);
+		assertThat(serverFlag(clientA.waitForType("game", defaultTimeout))).isTrue();
+		assertThat(serverFlag(clientB.waitForType("game", defaultTimeout))).isFalse();
+
+		// REST update
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
+		headers.setContentType(MediaType.APPLICATION_JSON);
+		payload.addProperty("revision", revision + 2);
+		ResponseEntity<String> updateResp = restPost(restClient, "/game", payload.toString(), headers);
+		assertThat(updateResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(JsonParser.parseString(updateResp.getBody()).getAsJsonObject().get("server").getAsBoolean())
+				.isFalse();
+		assertThat(serverFlag(clientA.waitForType("game", defaultTimeout))).isTrue();
+		assertThat(serverFlag(clientB.waitForType("game", defaultTimeout))).isFalse();
+		assertThat(serverFlag(clientC.waitForType("game", defaultTimeout))).isFalse();
+
+		// REST initiative
+		JsonObject initiativePayload = new JsonObject();
+		initiativePayload.addProperty("playerNumber", 1);
+		initiativePayload.addProperty("initiative", 25);
+		ResponseEntity<String> initResp = restPost(restClient, "/game/initiative", initiativePayload.toString(),
+				headers);
+		assertThat(initResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(serverFlag(clientA.waitForType("game", defaultTimeout))).isTrue();
+		assertThat(serverFlag(clientB.waitForType("game", defaultTimeout))).isFalse();
+		assertThat(serverFlag(clientC.waitForType("game", defaultTimeout))).isFalse();
+
+		clientA.session.close();
+		clientB.session.close();
+		clientC.session.close();
+	}
+
+	/**
+	 * A restricted code without character permissions must not be able to remove
+	 * a character.
+	 */
+	@Test
+	void restrictedCodeCannotRemoveCharacters() throws Exception {
+		String restrictedCode = "restricted-remove-" + UUID.randomUUID();
+
+		TestHandler admin = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject gameMsg = admin.waitForType("game", defaultTimeout);
+		admin.waitForType("permissions", defaultTimeout);
+
+		JsonObject adminPayload = gameMsg.getAsJsonObject("payload").deepCopy();
+		long revision = adminPayload.get("revision").getAsLong();
+		adminPayload.getAsJsonArray("characters").add(buildMinimalCharacter());
+		adminPayload.addProperty("revision", revision + 1);
+		sendGameUpdate(admin.session, gameCode, adminPayload);
+		Thread.sleep(200);
+
+		JsonObject permissionsPayload = new JsonObject();
+		permissionsPayload.addProperty("code", restrictedCode);
+		JsonObject permissions = new JsonObject();
+		permissions.addProperty("round", true);
+		permissionsPayload.add("permissions", permissions);
+		JsonObject permMsg = new JsonObject();
+		permMsg.addProperty("type", "permissions");
+		permMsg.addProperty("code", gameCode);
+		permMsg.add("payload", permissionsPayload);
+		admin.session.sendMessage(new TextMessage(permMsg.toString()));
+		Thread.sleep(200);
+
+		TestHandler restricted = connectAndRequestGame(restrictedCode, wsClient, wsUrl);
+		JsonObject restrictedGame = restricted.waitForType("game", defaultTimeout);
+		assertThat(restrictedGame).isNotNull();
+
+		JsonObject payload = restrictedGame.getAsJsonObject("payload").deepCopy();
+		assertThat(payload.getAsJsonArray("characters")).hasSize(1);
+		payload.add("characters", new JsonArray());
+		payload.addProperty("revision", revision + 2);
+		sendGameUpdate(restricted.session, restrictedCode, payload);
+
+		JsonObject error = restricted.waitForType("error", defaultTimeout);
+		assertThat(error).isNotNull();
+		assertThat(error.get("message").getAsString()).isEqualTo("Permission(s) missing: characters");
+		assertRevisionViaRest(gameCode, revision + 1, restClient);
+
+		admin.session.close();
+		restricted.session.close();
+	}
+
+	/**
+	 * Only joining a game (request-game) creates it, other messages with an
+	 * unknown code are rejected.
+	 */
+	@Test
+	void onlyRequestGameCreatesGame() throws Exception {
+		TestHandler handler = new TestHandler();
+		handler.session = wsClient.execute(handler, wsUrl).get(5, TimeUnit.SECONDS);
+		JsonObject ping = new JsonObject();
+		ping.addProperty("type", "ping");
+		ping.addProperty("code", gameCode);
+		handler.session.sendMessage(new TextMessage(ping.toString()));
+
+		JsonObject error = handler.waitForType("error", defaultTimeout);
+		assertThat(error).isNotNull();
+		assertThat(error.get("message").getAsString()).startsWith("Invalid game code");
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
+		headers.setContentType(MediaType.APPLICATION_JSON);
+		JsonObject initiative = new JsonObject();
+		initiative.addProperty("playerNumber", 1);
+		initiative.addProperty("initiative", 25);
+		assertThat(restPost(restClient, "/game/initiative", initiative.toString(), headers).getStatusCode())
+				.isEqualTo(HttpStatus.FORBIDDEN);
+		assertThat(restPost(restClient, "/game", "{\"revision\":1}", headers).getStatusCode())
+				.isEqualTo(HttpStatus.FORBIDDEN);
+
+		// joining creates the game
+		handler.session.sendMessage(new TextMessage(requestGame(gameCode).toString()));
+		assertThat(handler.waitForType("game", defaultTimeout)).isNotNull();
+		handler.session.close();
+	}
+
+	private static JsonObject requestGame(String code) {
+		JsonObject request = new JsonObject();
+		request.addProperty("type", "request-game");
+		request.addProperty("code", code);
+		return request;
+	}
+
+	/**
+	 * Revisions above the limit would make the game unusable for clients (javascript
+	 * numbers), they are rejected.
+	 */
+	@Test
+	void revisionAboveLimitIsRejected() throws Exception {
+		TestHandler handler = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject game = handler.waitForType("game", defaultTimeout);
+		long revision = game.getAsJsonObject("payload").get("revision").getAsLong();
+
+		JsonObject payload = game.getAsJsonObject("payload").deepCopy();
+		payload.addProperty("revision", Manager.MAX_REVISION + 1);
+		sendGameUpdate(handler.session, gameCode, payload);
+
+		JsonObject error = handler.waitForType("error", defaultTimeout);
+		assertThat(error).isNotNull();
+		assertThat(error.get("message").getAsString()).isEqualTo("invalid revision");
+		assertRevisionViaRest(gameCode, revision, restClient);
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
+		headers.setContentType(MediaType.APPLICATION_JSON);
+		assertThat(restPost(restClient, "/game", payload.toString(), headers).getStatusCode())
+				.isEqualTo(HttpStatus.BAD_REQUEST);
+
+		handler.session.close();
+	}
+
+	private void createRestrictedCode(TestHandler admin, String restrictedCode, boolean settings) throws Exception {
+		JsonObject permissions = new JsonObject();
+		permissions.addProperty("settings", settings);
+		JsonObject permissionsPayload = new JsonObject();
+		permissionsPayload.addProperty("code", restrictedCode);
+		permissionsPayload.add("permissions", permissions);
+		JsonObject permMsg = new JsonObject();
+		permMsg.addProperty("type", "permissions");
+		permMsg.addProperty("code", gameCode);
+		permMsg.add("payload", permissionsPayload);
+		admin.session.sendMessage(new TextMessage(permMsg.toString()));
+		Thread.sleep(200);
+	}
+
+	private static JsonObject settingsMessage(String code, String locale) {
+		JsonObject settingsPayload = new JsonObject();
+		settingsPayload.addProperty("locale", locale);
+		JsonObject settingsMsg = new JsonObject();
+		settingsMsg.addProperty("type", "settings");
+		settingsMsg.addProperty("code", code);
+		settingsMsg.add("payload", settingsPayload);
+		return settingsMsg;
+	}
+
+	/**
+	 * Restricted codes may only change the shared settings with the settings
+	 * permission.
+	 */
+	@Test
+	void restrictedCodeNeedsSettingsPermission() throws Exception {
+		String readOnlyCode = "settings-read-" + UUID.randomUUID();
+		String writeCode = "settings-write-" + UUID.randomUUID();
+
+		TestHandler admin = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		admin.waitForType("game", defaultTimeout);
+		createRestrictedCode(admin, readOnlyCode, false);
+		createRestrictedCode(admin, writeCode, true);
+
+		TestHandler readOnly = connectAndRequestGame(readOnlyCode, wsClient, wsUrl);
+		readOnly.waitForType("game", defaultTimeout);
+		readOnly.session.sendMessage(new TextMessage(settingsMessage(readOnlyCode, "de").toString()));
+		JsonObject error = readOnly.waitForType("error", defaultTimeout);
+		assertThat(error).isNotNull();
+		assertThat(error.get("message").getAsString()).isEqualTo("Settings permission missing");
+		assertThat(admin.waitForType("settings", shortTimeout)).isNull();
+
+		TestHandler write = connectAndRequestGame(writeCode, wsClient, wsUrl);
+		write.waitForType("game", defaultTimeout);
+		write.session.sendMessage(new TextMessage(settingsMessage(writeCode, "fr").toString()));
+		JsonObject broadcast = admin.waitForType("settings", defaultTimeout);
+		assertThat(broadcast).isNotNull();
+		assertThat(broadcast.getAsJsonObject("payload").get("locale").getAsString()).isEqualTo("fr");
+
+		admin.session.close();
+		readOnly.session.close();
+		write.session.close();
+	}
+
+	/**
+	 * Permission codes must not be empty.
+	 */
+	@Test
+	void emptyPermissionCodeIsRejected() throws Exception {
+		TestHandler admin = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		admin.waitForType("game", defaultTimeout);
+
+		JsonObject permissionsPayload = new JsonObject();
+		permissionsPayload.addProperty("code", " ");
+		permissionsPayload.add("permissions", new JsonObject());
+		JsonObject permMsg = new JsonObject();
+		permMsg.addProperty("type", "permissions");
+		permMsg.addProperty("code", gameCode);
+		permMsg.add("payload", permissionsPayload);
+		admin.session.sendMessage(new TextMessage(permMsg.toString()));
+
+		JsonObject error = admin.waitForType("error", defaultTimeout);
+		assertThat(error).isNotNull();
+		assertThat(error.get("message").getAsString()).isEqualTo("empty 'game code'");
+
+		admin.session.close();
+	}
+
+	/**
+	 * A REST request with a new code creates the game (public server).
+	 */
+	@Test
+	void restRequestCreatesNewGame() {
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
+		ResponseEntity<String> resp = restGet(restClient, "/game", headers);
+		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(JsonParser.parseString(resp.getBody()).getAsJsonObject().get("revision").getAsLong())
+				.isEqualTo(-1L);
 	}
 }

@@ -4,6 +4,9 @@ import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.Map;
 
+import com.google.gson.annotations.JsonAdapter;
+
+import de.champonthis.ghs.server.util.LootMapAdapter;
 import de.champonthis.ghs.server.util.Required;
 import lombok.Data;
 
@@ -12,6 +15,7 @@ public class CharacterProgress {
 
 	private int experience = 0;
 	private int gold = 0;
+	@JsonAdapter(value = LootMapAdapter.class, nullSafe = false)
 	@Required
 	private Map<LootType, Integer> loot = new HashMap<>();
 	private String itemNotes = "";

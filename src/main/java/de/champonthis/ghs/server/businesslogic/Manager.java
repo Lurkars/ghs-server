@@ -1,6 +1,7 @@
 package de.champonthis.ghs.server.businesslogic;
 
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.annotation.Value;
@@ -27,6 +28,10 @@ public class Manager implements SmartInitializingSingleton {
 	private final GameCodeRepository gameCodeRepository;
 	private final SettingRepository settingRepository;
 	private final boolean gameCodesDump;
+	private final ConcurrentHashMap<Long, Object> gameLocks = new ConcurrentHashMap<>();
+
+	// far below 2^53, clients store revisions as javascript numbers and must still be able to increment them
+	public static final long MAX_REVISION = 1L << 50;
 
 	public Manager(
 			@Value("${ghs-server.gameCodesDump:true}") boolean gameCodesDump,
@@ -82,6 +87,29 @@ public class Manager implements SmartInitializingSingleton {
 		return gameCodeRepository.count();
 	}
 
+	public static boolean validRevision(Long revision) {
+		return revision != null && revision <= MAX_REVISION;
+	}
+
+	// guards read-check-write of a game, concurrent updates with the same revision must not both be accepted
+	public Object gameLock(long gameId) {
+		return gameLocks.computeIfAbsent(gameId, id -> new Object());
+	}
+
+	// creates the game only once, even if several clients connect with a new code at the same time
+	public synchronized Long createGameForCode(String code, GameModel gameModel) {
+		Long gameId = getGameIdByGameCode(code);
+		if (gameId != null) {
+			return gameId;
+		}
+		if (gameModel.getRevision() == null) {
+			gameModel.setRevision(-1L);
+		}
+		gameId = createGame(gameModel);
+		createGameCode(code, gameId);
+		return gameId;
+	}
+
 	public void createGameCode(String code, long gameId) {
 		GameCode gameCode = new GameCode();
 		gameCode.setGameCode(code);
@@ -97,23 +125,24 @@ public class Manager implements SmartInitializingSingleton {
 		gameCodeRepository.save(gameCode);
 	}
 
+	public GameCode getGameCode(String code) {
+		return gameCodeRepository.findById(code).orElse(null);
+	}
+
 	public Long getGameIdByGameCode(String code) {
-		GameCode gameCode = gameCodeRepository.findById(code).orElse(null);
-
-		if (gameCode != null) {
-			return gameCode.getGameId();
-		}
-
-		return null;
+		GameCode gameCode = getGameCode(code);
+		return gameCode != null ? gameCode.getGameId() : null;
 	}
 
 	public Permissions getPermissionsByGameCode(String code) {
-		GameCode gameCode = gameCodeRepository.findById(code).orElse(null);
+		return getPermissions(getGameCode(code));
+	}
 
+	// null for the root game code without restrictions
+	public Permissions getPermissions(GameCode gameCode) {
 		if (gameCode != null && StringUtils.hasText(gameCode.getJsonPath())) {
 			return gson.fromJson(gameCode.getJsonPath(), Permissions.class);
 		}
-
 		return null;
 	}
 

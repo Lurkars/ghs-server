@@ -7,6 +7,8 @@ import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
+import de.champonthis.ghs.server.util.GhsPaths;
+
 @Configuration
 @EnableWebMvc
 public class WebConfig implements WebMvcConfigurer {
@@ -16,7 +18,7 @@ public class WebConfig implements WebMvcConfigurer {
 		registry.addResourceHandler("/noclient.html").addResourceLocations("classpath:/public/");
 
 		registry.addResourceHandler("/**").addResourceLocations(
-				"file:" + new File(System.getProperty("user.home"), ".ghs" + File.separator + "gloomhavensecretariat")
+				"file:" + GhsPaths.clientFolder()
 						.getAbsolutePath() + File.separator);
 	}
 

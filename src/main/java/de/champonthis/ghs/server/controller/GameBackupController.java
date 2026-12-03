@@ -7,6 +7,10 @@ import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.MessageDigest;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
@@ -45,17 +49,39 @@ public class GameBackupController {
 			throw new ResponseStatusException(HttpStatus.NOT_IMPLEMENTED);
 		}
 
-		if (StringUtils.hasText(authorization) && !authorization.equals(authorizationHeader)) {
+		if (!StringUtils.hasText(authorization)) {
 			throw new ResponseStatusException(HttpStatus.FORBIDDEN);
 		}
 
-		try (Writer writer = new BufferedWriter(new OutputStreamWriter(
-				new FileOutputStream(path + (path.endsWith(File.separator) ? "" : File.separator) + filename),
+		if (authorizationHeader == null || !MessageDigest.isEqual(authorization.getBytes(StandardCharsets.UTF_8),
+				authorizationHeader.getBytes(StandardCharsets.UTF_8))) {
+			throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+		}
+
+		File file = backupFile(filename);
+
+		try (Writer writer = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(file),
 				StandardCharsets.UTF_8))) {
 			writer.write(payload);
 		} catch (IOException e) {
 			e.printStackTrace();
 			throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR);
+		}
+	}
+
+	private File backupFile(String filename) {
+		if (!StringUtils.hasText(filename) || filename.contains("/") || filename.contains("\\")) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid filename");
+		}
+		try {
+			Path folder = Paths.get(path).toAbsolutePath().normalize();
+			Path file = folder.resolve(filename).normalize();
+			if (!folder.equals(file.getParent())) {
+				throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid filename");
+			}
+			return file.toFile();
+		} catch (InvalidPathException e) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid filename");
 		}
 	}
 

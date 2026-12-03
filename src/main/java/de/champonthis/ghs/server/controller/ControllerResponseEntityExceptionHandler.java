@@ -29,7 +29,6 @@ public class ControllerResponseEntityExceptionHandler extends ResponseEntityExce
 		JsonObject errorResponse = new JsonObject();
 		errorResponse.addProperty("timestamp", Instant.now().toString());
 		errorResponse.addProperty("status", exception.getStatusCode().value());
-		// errorResponse.addProperty("error", exception.getStatus().getReasonPhrase());
 		if (StringUtils.hasText(exception.getReason())) {
 			errorResponse.addProperty("reason", exception.getReason());
 		}

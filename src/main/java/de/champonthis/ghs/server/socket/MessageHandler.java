@@ -1,15 +1,13 @@
 package de.champonthis.ghs.server.socket;
 
-import java.time.Duration;
-import java.util.Collections;
-import java.util.Iterator;
+import java.io.IOException;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
-import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.socket.CloseStatus;
@@ -24,9 +22,9 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import de.champonthis.ghs.server.businesslogic.Manager;
-import de.champonthis.ghs.server.model.GameCharacterModel;
+import de.champonthis.ghs.server.businesslogic.PermissionChecks;
+import de.champonthis.ghs.server.entity.GameCode;
 import de.champonthis.ghs.server.model.GameModel;
-import de.champonthis.ghs.server.model.GameMonsterModel;
 import de.champonthis.ghs.server.model.Identifier;
 import de.champonthis.ghs.server.model.Party;
 import de.champonthis.ghs.server.model.Permissions;
@@ -34,21 +32,15 @@ import de.champonthis.ghs.server.model.Settings;
 import de.champonthis.ghs.server.socket.exception.SendErrorException;
 import de.champonthis.ghs.server.socket.model.MessageType;
 import de.champonthis.ghs.server.socket.model.WebSocketSessionContainer;
-import lombok.Getter;
 
 @Component
 public class MessageHandler extends TextWebSocketHandler {
 
-	@Getter
-	private final List<WebSocketSessionContainer> webSocketSessions = Collections.synchronizedList(new LinkedList<>());
-	@Getter
-	private final List<WebSocketSessionContainer> webSocketSessionsCleanUp = Collections
-			.synchronizedList(new LinkedList<>());
+	// ordered by connection, the first session of a game is its server session
+	private final List<WebSocketSessionContainer> webSocketSessions = new CopyOnWriteArrayList<>();
 
 	private final Manager manager;
 	private final Gson gson;
-	private final ThreadPoolTaskScheduler threadPoolTaskScheduler;
-	private ScheduledFuture<?> cleanUpSessionTask;
 
 	private final String buildVersion;
 	private final boolean isPublic;
@@ -61,11 +53,9 @@ public class MessageHandler extends TextWebSocketHandler {
 			@Value("${ghs-server.debug:false}") boolean debug,
 			@Value("${ghs-server.ping:}") Integer ping,
 			Manager manager,
-			Gson gson,
-			ThreadPoolTaskScheduler threadPoolTaskScheduler) {
+			Gson gson) {
 		this.manager = manager;
 		this.gson = gson;
-		this.threadPoolTaskScheduler = threadPoolTaskScheduler;
 		this.buildVersion = buildVersion;
 		this.isPublic = isPublic;
 		this.debug = debug;
@@ -81,76 +71,25 @@ public class MessageHandler extends TextWebSocketHandler {
 	@Override
 	public void afterConnectionClosed(WebSocketSession session, CloseStatus status) throws Exception {
 		super.afterConnectionClosed(session, status);
-		WebSocketSessionContainer webSocketSessionContainer = null;
-		Iterator<WebSocketSessionContainer> findSession = webSocketSessions.iterator();
-		while (findSession.hasNext()) {
-			WebSocketSessionContainer container = findSession.next();
-			if (container.getSession() == session) {
-				webSocketSessionContainer = container;
-				break;
-			}
+		WebSocketSessionContainer closed = findContainer(session);
+		if (closed == null) {
+			return;
 		}
-		if (webSocketSessionContainer != null) {
-			if (cleanUpSessionTask != null) {
-				cleanUpSessionTask.cancel(false);
-			}
-			long gameId = webSocketSessionContainer.getGameId();
-			webSocketSessionContainer.setGameId(-1);
-			webSocketSessionsCleanUp.add(webSocketSessionContainer);
-			if (gameId != -1) {
-				Iterator<WebSocketSessionContainer> findOthers = webSocketSessions.iterator();
-				while (findOthers.hasNext()) {
-					try {
-						WebSocketSessionContainer container = findOthers.next();
-						if (webSocketSessionsCleanUp.indexOf(container) == -1 && container.getGameId() == gameId) {
-							if (container.getSession() != session && container.getSession().isOpen()) {
-								GameModel game = manager.getGame(gameId);
-								if (game == null) {
-									sendError(container.getSession(), "No game found for 'id=" + gameId + "'");
-								} else {
-									game.setServer(isServerSession(container.getSession(), gameId));
-									game.setServerPing(ping);
-									JsonObject gameResponse = new JsonObject();
-									gameResponse.addProperty("type", "game-update");
-									gameResponse.add("payload", gson.toJsonTree(game));
-									gameResponse.addProperty("serverVersion", buildVersion);
-									try {
-										container.getSession().sendMessage(new TextMessage(gson.toJson(gameResponse)));
-									} catch (IllegalStateException e) {
-										// session closed between isOpen() check and send — ignore
-									}
-								}
-							}
-						}
-					} catch (Exception e) {
-						e.printStackTrace();
-						break;
+		webSocketSessions.remove(closed);
+		long gameId = closed.getGameId();
+		if (gameId != -1) {
+			try {
+				// the server session might have changed
+				synchronized (manager.gameLock(gameId)) {
+					GameModel game = manager.getGame(gameId);
+					if (game != null) {
+						broadcastGame(gameId, null, "game-update", game, null);
 					}
 				}
-			}
-
-			if (cleanUpSessionTask == null || cleanUpSessionTask.isCancelled()) {
-				try {
-					cleanUpSessionTask = threadPoolTaskScheduler.scheduleWithFixedDelay(new CleanUpSessionsRunner(),
-							Duration.ofMillis(120000));
-				} catch (Exception e) {
+			} catch (Exception e) {
+				if (debug) {
 					e.printStackTrace();
 				}
-			}
-		}
-	}
-
-	class CleanUpSessionsRunner implements Runnable {
-
-		@Override
-		public void run() {
-			try {
-				for (WebSocketSessionContainer container : webSocketSessionsCleanUp) {
-					webSocketSessions.remove(container);
-				}
-				webSocketSessionsCleanUp.clear();
-			} catch (Exception e) {
-				e.printStackTrace();
 			}
 		}
 	}
@@ -158,9 +97,7 @@ public class MessageHandler extends TextWebSocketHandler {
 	@Override
 	public void handleMessage(WebSocketSession session, WebSocketMessage<?> message) throws Exception {
 		super.handleMessage(session, message);
-		if (message instanceof TextMessage) {
-			TextMessage textMessage = (TextMessage) message;
-
+		if (message instanceof TextMessage textMessage) {
 			try {
 				JsonObject messageObject = JsonParser.parseString(textMessage.getPayload()).getAsJsonObject();
 
@@ -176,482 +113,351 @@ public class MessageHandler extends TextWebSocketHandler {
 					sendError(session, "game code too long!");
 				}
 
-				Long gameId = manager.getGameIdByGameCode(gameCode);
+				MessageType type = messageType(session, messageObject);
+
+				GameCode gameCodeEntity = manager.getGameCode(gameCode);
+				Long gameId = gameCodeEntity != null ? gameCodeEntity.getGameId() : null;
+				Permissions permissions = manager.getPermissions(gameCodeEntity);
 
 				if (gameId == null) {
-					// if first game code or public create new game for game code
-					if (manager.countGameCodes() == 0 || isPublic) {
+					// if first game code or public create new game for game code, only clients joining a game create it
+					if (type == MessageType.REQUEST_GAME && (manager.countGameCodes() == 0 || isPublic)) {
 						GameModel game = new GameModel();
-						game.setRevision(-1L);
 						if (messageObject.get("payload") != null && !messageObject.get("payload").isJsonNull()) {
 							game = gson.fromJson(messageObject.get("payload"), GameModel.class);
 						}
-						gameId = manager.createGame(game);
-						manager.createGameCode(gameCode, gameId);
+						if (game.getRevision() != null && !Manager.validRevision(game.getRevision())) {
+							sendError(session, "invalid revision");
+						}
+						gameId = manager.createGameForCode(gameCode, game);
+						// the code might have been created in the meantime
+						permissions = manager.getPermissionsByGameCode(gameCode);
 					} else {
 						sendError(session, "Invalid game code '" + gameCode + "'");
 					}
 				}
 
-				if (gameId != null) {
-					GameModel game = manager.getGame(gameId);
-
-					if (game == null) {
-						sendError(session, "No game found for 'id=" + gameId + "'");
-					} else {
-
-						if (game.getParty() == null) {
-							game.setParty(new Party());
-						}
-
-						Permissions permissions = manager.getPermissionsByGameCode(gameCode);
-
-						game.setServer(isServerSession(session, gameId));
-						game.setServerPing(ping);
-
-						MessageType type = MessageType
-								.valueOf(messageObject.get("type").getAsString().toUpperCase().replace("-", "_"));
-
-						switch (type) {
-							case ERROR:
-								sendError(session, "cannot send errors to server!");
-								break;
-							case PING:
-								JsonObject pingMessage = new JsonObject();
-								pingMessage.addProperty("type", "ping");
-								pingMessage.addProperty("message", "pong");
-								pingMessage.addProperty("serverVersion", buildVersion);
-								session.sendMessage(new TextMessage(gson.toJson(pingMessage)));
-								break;
-							case GAME:
-							case GAME_UNDO:
-							case GAME_REDO:
-								if (messageObject.get("payload") == null || messageObject.get("payload").isJsonNull()) {
-									sendError(session, "'payload' missing");
-								}
-
-								GameModel gameUpdate = gson.fromJson(messageObject.get("payload"), GameModel.class);
-
-								if (gameUpdate == null) {
-									sendError(session, "invalid game payload");
-								} else {
-									if (Objects.equals(gameUpdate.getRevision(), game.getRevision())) {
-										game.setPlaySeconds(gameUpdate.getPlaySeconds());
-										gameUpdate = game;
-									} else if (gameUpdate.getRevision() < game.getRevision()) {
-										sendError(session, "invalid revision");
-									}
-
-									if (permissions != null) {
-
-										if (!permissions.isScenario()
-												&& !gson.toJson(gameUpdate.getScenario())
-														.equals(gson.toJson(game.getScenario()))) {
-											sendError(session, "Permission(s) missing: scenario");
-										}
-										if (!permissions.isScenario()
-												&& !gson.toJson(gameUpdate.getSections())
-														.equals(gson.toJson(game.getSections()))) {
-											sendError(session, "Permission(s) missing: scenario");
-										}
-										if (!permissions.isScenario() && (gameUpdate.getEdition() != null
-												&& !gameUpdate.getEdition().equals(game.getEdition())
-												|| game.getEdition() != null
-														&& !game.getEdition().equals(gameUpdate.getEdition()))) {
-											sendError(session, "Permission(s) missing: scenario");
-										}
-										if (!permissions.isElements() && !gson.toJson(gameUpdate.getElementBoard())
-												.equals(gson.toJson(game.getElementBoard()))) {
-											sendError(session, "Permission(s) missing: elements");
-										}
-										if (!permissions.isLootDeck()
-												&& !gson.toJson(gameUpdate.getLootDeck())
-														.equals(gson.toJson(game.getLootDeck()))) {
-											sendError(session, "Permission(s) missing: lootDeck");
-										}
-										if (!permissions.isRound() && gameUpdate.getRound() != game.getRound()) {
-											sendError(session, "Permission(s) missing: round");
-										}
-										if (!permissions.isRound() && !gameUpdate.getState().equals(game.getState())) {
-											sendError(session, "Permission(s) missing: round");
-										}
-										if (!permissions.isLevel() && gameUpdate.getLevel() != game.getLevel()) {
-											sendError(session, "Permission(s) missing: level");
-										}
-										if (!permissions.isAttackModifiers()
-												&& !gson.toJson(gameUpdate.getMonsterAttackModifierDeck())
-														.equals(gson.toJson(game.getMonsterAttackModifierDeck()))) {
-											sendError(session, "Permission(s) missing");
-										}
-										if (!permissions.isAttackModifiers()
-												&& !gson.toJson(gameUpdate.getAllyAttackModifierDeck())
-														.equals(gson.toJson(game.getAllyAttackModifierDeck()))) {
-											sendError(session, "Permission(s) missing: attackModifiers");
-										}
-										if (!permissions.isParty()
-												&& (!gson.toJson(gameUpdate.getParty())
-														.equals(gson.toJson(game.getParty()))
-														|| !gson
-																.toJson(gameUpdate.getParties())
-																.equals(gson.toJson(game.getParties())))) {
-											sendError(session, "Permission(s) missing: party");
-										}
-										if (!permissions.isCharacters()) {
-											for (GameCharacterModel updateCharacter : gameUpdate.getCharacters()) {
-												boolean characterPermission = false;
-												boolean roundPermissions = permissions.isRound()
-														&& gameUpdate.getState() != game.getState();
-												boolean lootDeckPermissions = permissions.isLootDeck() && !gson
-														.toJson(gameUpdate.getLootDeck())
-														.equals(gson.toJson(game.getLootDeck()));
-												boolean scenarioPermissions = permissions.isScenario() && !gson
-														.toJson(gameUpdate.getScenario())
-														.equals(gson.toJson(game.getScenario()));
-
-												for (GameCharacterModel character : game.getCharacters()) {
-													if (updateCharacter.getName().equals(character.getName())
-															&& updateCharacter.getEdition()
-																	.equals(character.getEdition())) {
-														for (Identifier characterFigure : permissions.getCharacter()) {
-															if (characterFigure.getName().equals(character.getName())
-																	&& characterFigure.getEdition()
-																			.equals(character.getEdition())) {
-																characterPermission = true;
-																break;
-															}
-														}
-														if (characterPermission) {
-															break;
-														} else {
-															updateCharacter.getAttackModifierDeck()
-																	.setActive(
-																			character.getAttackModifierDeck()
-																					.isActive());
-
-															if (permissions.isRound()) {
-																character.setOff(updateCharacter.isOff());
-																character.setActive(updateCharacter.isActive());
-																character
-																		.setEntityConditions(
-																				updateCharacter.getEntityConditions());
-															}
-
-															if (roundPermissions || scenarioPermissions) {
-																character.setOff(updateCharacter.isOff());
-																character.setActive(updateCharacter.isActive());
-																character
-																		.setInitiative(updateCharacter.getInitiative());
-																character
-																		.setEntityConditions(
-																				updateCharacter.getEntityConditions());
-																character
-																		.setAttackModifierDeck(
-																				updateCharacter
-																						.getAttackModifierDeck());
-															}
-
-															if (scenarioPermissions) {
-																character.setHealth(updateCharacter.getHealth());
-																character.setMaxHealth(updateCharacter.getMaxHealth());
-																character.setLoot(updateCharacter.getLoot());
-																character.setLootCards(updateCharacter.getLootCards());
-																character.setTreasures(updateCharacter.getTreasures());
-																character
-																		.setExperience(updateCharacter.getExperience());
-																character
-																		.setEntityConditions(
-																				updateCharacter.getEntityConditions());
-																character.setSummons(updateCharacter.getSummons());
-																character.setExhausted(updateCharacter.isExhausted());
-																character.setToken(updateCharacter.getToken());
-															}
-
-															if (lootDeckPermissions) {
-																character.setLoot(updateCharacter.getLoot());
-																character.setLootCards(updateCharacter.getLootCards());
-															}
-															String characterJson = gson.toJson(character);
-															String updateCharacterJson = gson.toJson(updateCharacter);
-															if (characterJson.equals(updateCharacterJson)) {
-																characterPermission = true;
-																break;
-															}
-														}
-													}
-												}
-												if (!characterPermission) {
-													sendError(session, "Permission(s) missing: characters");
-												}
-											}
-										}
-										if (!permissions.isMonsters()) {
-											for (GameMonsterModel updateMonster : gameUpdate.getMonsters()) {
-												boolean monsterPermission = false;
-												boolean roundPermissions = permissions.isRound()
-														&& gameUpdate.getState() != game.getState();
-												boolean scenarioPermissions = permissions.isScenario() && !gson
-														.toJson(gameUpdate.getScenario())
-														.equals(gson.toJson(game.getScenario()));
-												for (GameMonsterModel monster : game.getMonsters()) {
-													if (updateMonster.getName().equals(monster.getName())
-															&& updateMonster.getEdition()
-																	.equals(monster.getEdition())) {
-														for (Identifier monsterFigure : permissions.getMonster()) {
-															if (monsterFigure.getName().equals(monster.getName())
-																	&& monsterFigure.getEdition()
-																			.equals(monster.getEdition())) {
-																monsterPermission = true;
-																break;
-															}
-														}
-														if (monsterPermission) {
-															break;
-														} else {
-
-															if (permissions.isRound()) {
-																monster.setOff(updateMonster.isOff());
-																monster.setActive(updateMonster.isActive());
-																monster.setEntities(updateMonster.getEntities());
-															}
-
-															if (roundPermissions) {
-																monster.setAbility(updateMonster.getAbility());
-																monster.setAbilities(updateMonster.getAbilities());
-																monster.setEntities(updateMonster.getEntities());
-																monster.setActive(updateMonster.isActive());
-																monster.setOff(updateMonster.isOff());
-															}
-
-															if (scenarioPermissions
-																	|| gson.toJson(updateMonster)
-																			.equals(gson.toJson(monster))) {
-																monsterPermission = true;
-																break;
-															}
-														}
-													}
-												}
-												if (!monsterPermission && !game.getMonsters().isEmpty()
-														&& !scenarioPermissions) {
-													sendError(session, "Permission(s) missing: monsters");
-												}
-											}
-										}
-									}
-
-									gameUpdate.setServer(false);
-									gameUpdate.setServerPing(ping);
-									manager.setGame(gameId, gameUpdate);
-
-									for (WebSocketSessionContainer container : webSocketSessions) {
-										if (!container.getSession().getId().equals(session.getId())
-												&& container.getGameId() == gameId
-												&& !webSocketSessionsCleanUp.contains(container)) {
-											JsonObject gameResponse = new JsonObject();
-											if (!game.isServer()) {
-												gameUpdate.setServer(isServerSession(container.getSession(), gameId));
-											}
-											gameUpdate.setServerPing(ping);
-											gameResponse.addProperty("type",
-													type.toString().toLowerCase().replace('_', '-'));
-											gameResponse.add("payload", gson.toJsonTree(gameUpdate));
-											gameResponse.add("undoinfo", messageObject.get("undoinfo"));
-											gameResponse.add("revision", messageObject.get("revision"));
-											gameResponse.add("undolength", messageObject.get("undolength"));
-											gameResponse.addProperty("serverVersion", buildVersion);
-											container.getSession()
-													.sendMessage(new TextMessage(gson.toJson(gameResponse)));
-										}
-									}
-								}
-								break;
-							case GAME_UPDATE:
-								if (messageObject.get("payload") == null || messageObject.get("payload").isJsonNull()) {
-									sendError(session, "'payload' missing");
-								}
-
-								GameModel updateGame = gson.fromJson(messageObject.get("payload"), GameModel.class);
-
-								if (updateGame == null) {
-									sendError(session, "invalid game payload");
-								} else {
-
-									game.setPlaySeconds(updateGame.getPlaySeconds());
-									updateGame = game;
-
-									updateGame.setServer(false);
-									updateGame.setServerPing(ping);
-									manager.setGame(gameId, updateGame);
-
-									for (WebSocketSessionContainer container : webSocketSessions) {
-										if (!container.getSession().getId().equals(session.getId())
-												&& container.getGameId() == gameId
-												&& !webSocketSessionsCleanUp.contains(container)) {
-											JsonObject gameResponse = new JsonObject();
-											if (!game.isServer()) {
-												updateGame.setServer(isServerSession(container.getSession(), gameId));
-											}
-											updateGame.setServerPing(ping);
-											gameResponse.addProperty("type", "game-update");
-											gameResponse.add("payload", gson.toJsonTree(updateGame));
-											gameResponse.addProperty("serverVersion", buildVersion);
-											container.getSession()
-													.sendMessage(new TextMessage(gson.toJson(gameResponse)));
-										}
-									}
-								}
-								break;
-							case PERMISSIONS:
-								if (permissions != null) {
-									sendError(session, "Cannot create permissions!");
-								}
-
-								if (messageObject.get("payload") == null || messageObject.get("payload").isJsonNull()) {
-									sendError(session, "'payload' missing");
-								}
-
-								JsonElement payload = messageObject.get("payload");
-								if (!payload.isJsonObject() || !payload.getAsJsonObject().has("code")
-										|| !payload.getAsJsonObject().has("permissions")) {
-									sendError(session, "invalid 'payload'");
-								}
-
-								String permissionGameCode = payload.getAsJsonObject().get("code").getAsString();
-
-								Long permissionGameId = manager.getGameIdByGameCode(permissionGameCode);
-
-								if (permissionGameId != null && !permissionGameId.equals(gameId)
-										|| permissionGameCode.equals(gameCode)) {
-									sendError(session, "'game code' already in use");
-								}
-
-								if (permissionGameId != null
-										&& manager.getPermissionsByGameCode(permissionGameCode) == null) {
-									sendError(session, "cannot overwrite root permissions");
-								}
-
-								Permissions permissionPermissions = gson.fromJson(
-										payload.getAsJsonObject().get("permissions"),
-										Permissions.class);
-
-								if (permissionPermissions.isCharacters()) {
-									permissionPermissions.setCharacter(new LinkedList<Identifier>());
-								}
-
-								if (permissionPermissions.isMonsters()) {
-									permissionPermissions.setMonster(new LinkedList<Identifier>());
-								}
-
-								manager.saveGameCode(permissionGameCode, gson.toJson(permissionPermissions), gameId);
-								break;
-							case REQUEST_GAME:
-								game.setServer(isServerSession(session, gameId));
-								game.setServerPing(ping);
-
-								JsonObject gameResponse = new JsonObject();
-								gameResponse.addProperty("type", "game");
-								gameResponse.add("payload", gson.toJsonTree(game));
-								gameResponse.addProperty("serverVersion", buildVersion);
-								session.sendMessage(new TextMessage(gson.toJson(gameResponse)));
-
-								JsonObject permissionsResponse = new JsonObject();
-								permissionsResponse.addProperty("type", "permissions");
-								permissionsResponse.add("payload", gson.toJsonTree(permissions));
-								permissionsResponse.addProperty("serverVersion", buildVersion);
-								session.sendMessage(new TextMessage(gson.toJson(permissionsResponse)));
-
-								if (!game.isServer()) {
-									for (WebSocketSessionContainer container : webSocketSessions) {
-										if (container.getGameId() == gameId
-												&& webSocketSessionsCleanUp.indexOf(container) == -1) {
-											JsonObject updateResponse = new JsonObject();
-											updateResponse.addProperty("type", "requestUpdate");
-											updateResponse.addProperty("serverVersion", buildVersion);
-											container.getSession()
-													.sendMessage(new TextMessage(gson.toJson(updateResponse)));
-											break;
-										}
-									}
-								}
-
-								break;
-							case REQUEST_SETTINGS:
-								Settings settings = manager.getSettings(gameId);
-								JsonObject settingsRequestResponse = new JsonObject();
-								settingsRequestResponse.addProperty("type", "settings");
-
-								if (settings != null) {
-									settingsRequestResponse.add("payload", gson.toJsonTree(settings));
-								}
-								settingsRequestResponse.addProperty("serverVersion", buildVersion);
-								session.sendMessage(new TextMessage(gson.toJson(settingsRequestResponse)));
-								break;
-							case SETTINGS:
-								if (messageObject.get("payload") == null || messageObject.get("payload").isJsonNull()) {
-									sendError(session, "'payload' missing");
-								}
-
-								Settings settingsUpdate = gson.fromJson(messageObject.get("payload"), Settings.class);
-
-								if (settingsUpdate == null) {
-									sendError(session, "invalid settings payload");
-								}
-
-								if (manager.getSettings(gameId) == null) {
-									manager.createSettings(settingsUpdate, gameId);
-								} else {
-									manager.setSettings(settingsUpdate, gameId);
-								}
-
-								for (WebSocketSessionContainer container : webSocketSessions) {
-									if (container.getSession() != session && container.getGameId() == gameId
-											&& !webSocketSessionsCleanUp.contains(container)) {
-										JsonObject settingsResponse = new JsonObject();
-										settingsResponse.addProperty("type", "settings");
-										settingsResponse.add("payload", gson.toJsonTree(settingsUpdate));
-										settingsResponse.addProperty("serverVersion", buildVersion);
-										container.getSession()
-												.sendMessage(new TextMessage(gson.toJson(settingsResponse)));
-									}
-								}
-								break;
-							default:
-								sendError(session, "invalid message type");
-								break;
-						}
-					}
+				synchronized (manager.gameLock(gameId)) {
+					handleGameMessage(session, messageObject, type, gameCode, gameId, permissions);
 				}
 			} catch (Exception e) {
 				if (!(e instanceof SendErrorException)) {
-					sendError(session, e.getMessage(), false);
+					sendError(session, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(), false);
 					if (debug) {
 						e.printStackTrace();
 					}
 				}
 			}
 		}
-
 	}
 
-	public boolean isServerSession(WebSocketSession session, Long gameId) {
-		long serverSessionIndex = Long.MAX_VALUE;
-		boolean isServer = false;
-		for (WebSocketSessionContainer container : webSocketSessions) {
-			if (!webSocketSessionsCleanUp.contains(container)) {
-				int containerIndex = webSocketSessions.indexOf(container);
-				if (container.getSession() == session) {
-					if (containerIndex < serverSessionIndex) {
-						serverSessionIndex = containerIndex;
-						isServer = true;
-					}
-					container.setGameId(gameId);
-					break;
-				} else if (container.getGameId() == gameId && containerIndex < serverSessionIndex) {
-					serverSessionIndex = containerIndex;
+	private MessageType messageType(WebSocketSession session, JsonObject messageObject) throws Exception {
+		if (messageObject.get("type") == null || messageObject.get("type").isJsonNull()) {
+			sendError(session, "'type' missing");
+		}
+		try {
+			return MessageType
+					.valueOf(messageObject.get("type").getAsString().toUpperCase(Locale.ROOT).replace("-", "_"));
+		} catch (IllegalArgumentException e) {
+			sendError(session, "invalid message type");
+			return null;
+		}
+	}
+
+	private void handleGameMessage(WebSocketSession session, JsonObject messageObject, MessageType type,
+			String gameCode, long gameId, Permissions permissions) throws Exception {
+		GameModel game = manager.getGame(gameId);
+
+		if (game == null) {
+			sendError(session, "No game found for 'id=" + gameId + "'");
+		}
+
+		if (game.getParty() == null) {
+			game.setParty(new Party());
+		}
+
+		game.setServer(isServerSession(session, gameId));
+		game.setServerPing(ping);
+
+		switch (type) {
+			case ERROR:
+				sendError(session, "cannot send errors to server!");
+				break;
+			case PING:
+				JsonObject pingMessage = new JsonObject();
+				pingMessage.addProperty("type", "ping");
+				pingMessage.addProperty("message", "pong");
+				pingMessage.addProperty("serverVersion", buildVersion);
+				send(session, new TextMessage(gson.toJson(pingMessage)));
+				break;
+			case GAME:
+			case GAME_UNDO:
+			case GAME_REDO:
+				if (messageObject.get("payload") == null || messageObject.get("payload").isJsonNull()) {
+					sendError(session, "'payload' missing");
 				}
+
+				GameModel gameUpdate = gson.fromJson(messageObject.get("payload"), GameModel.class);
+
+				if (gameUpdate == null) {
+					sendError(session, "invalid game payload");
+				}
+
+				if (!Manager.validRevision(gameUpdate.getRevision())) {
+					sendError(session, "invalid revision");
+				} else if (Objects.equals(gameUpdate.getRevision(), game.getRevision())) {
+					game.setPlaySeconds(gameUpdate.getPlaySeconds());
+					gameUpdate = game;
+				} else if (gameUpdate.getRevision() < game.getRevision()) {
+					sendError(session, "invalid revision");
+				}
+
+				if (permissions != null) {
+					String permissionError = PermissionChecks.check(permissions, game, gameUpdate, gson);
+					if (permissionError != null) {
+						sendError(session, permissionError);
+					}
+				}
+
+				gameUpdate.setServer(false);
+				gameUpdate.setServerPing(ping);
+				manager.setGame(gameId, gameUpdate);
+
+				JsonObject undoInfo = new JsonObject();
+				undoInfo.add("undoinfo", messageObject.get("undoinfo"));
+				undoInfo.add("revision", messageObject.get("revision"));
+				undoInfo.add("undolength", messageObject.get("undolength"));
+				broadcastGame(gameId, session, type.toString().toLowerCase(Locale.ROOT).replace('_', '-'), gameUpdate,
+						undoInfo);
+				break;
+			case GAME_UPDATE:
+				if (messageObject.get("payload") == null || messageObject.get("payload").isJsonNull()) {
+					sendError(session, "'payload' missing");
+				}
+
+				GameModel updateGame = gson.fromJson(messageObject.get("payload"), GameModel.class);
+
+				if (updateGame == null) {
+					sendError(session, "invalid game payload");
+				}
+
+				game.setPlaySeconds(updateGame.getPlaySeconds());
+				game.setServer(false);
+				manager.setGame(gameId, game);
+
+				broadcastGame(gameId, session, "game-update", game, null);
+				break;
+			case PERMISSIONS:
+				if (permissions != null) {
+					sendError(session, "Cannot create permissions!");
+				}
+
+				if (messageObject.get("payload") == null || messageObject.get("payload").isJsonNull()) {
+					sendError(session, "'payload' missing");
+				}
+
+				JsonElement payload = messageObject.get("payload");
+				if (!payload.isJsonObject() || !payload.getAsJsonObject().has("code")
+						|| !payload.getAsJsonObject().has("permissions")) {
+					sendError(session, "invalid 'payload'");
+				}
+
+				String permissionGameCode = payload.getAsJsonObject().get("code").getAsString();
+
+				if (!StringUtils.hasText(permissionGameCode)) {
+					sendError(session, "empty 'game code'");
+				} else if (permissionGameCode.length() > 1024) {
+					sendError(session, "game code too long!");
+				}
+
+				Long permissionGameId = manager.getGameIdByGameCode(permissionGameCode);
+
+				if (permissionGameId != null && !permissionGameId.equals(gameId)
+						|| permissionGameCode.equals(gameCode)) {
+					sendError(session, "'game code' already in use");
+				}
+
+				if (permissionGameId != null
+						&& manager.getPermissionsByGameCode(permissionGameCode) == null) {
+					sendError(session, "cannot overwrite root permissions");
+				}
+
+				Permissions permissionPermissions = gson.fromJson(
+						payload.getAsJsonObject().get("permissions"),
+						Permissions.class);
+
+				if (permissionPermissions.isCharacters()) {
+					permissionPermissions.setCharacter(new LinkedList<Identifier>());
+				}
+
+				if (permissionPermissions.isMonsters()) {
+					permissionPermissions.setMonster(new LinkedList<Identifier>());
+				}
+
+				manager.saveGameCode(permissionGameCode, gson.toJson(permissionPermissions), gameId);
+				break;
+			case REQUEST_GAME:
+				JsonObject gameResponse = new JsonObject();
+				gameResponse.addProperty("type", "game");
+				gameResponse.add("payload", gson.toJsonTree(game));
+				gameResponse.addProperty("serverVersion", buildVersion);
+				send(session, new TextMessage(gson.toJson(gameResponse)));
+
+				JsonObject permissionsResponse = new JsonObject();
+				permissionsResponse.addProperty("type", "permissions");
+				permissionsResponse.add("payload", gson.toJsonTree(permissions));
+				permissionsResponse.addProperty("serverVersion", buildVersion);
+				send(session, new TextMessage(gson.toJson(permissionsResponse)));
+
+				// ask the server session for its current state (play time)
+				if (!game.isServer()) {
+					WebSocketSessionContainer serverContainer = serverContainer(gameId);
+					if (serverContainer != null) {
+						JsonObject updateResponse = new JsonObject();
+						updateResponse.addProperty("type", "requestUpdate");
+						updateResponse.addProperty("serverVersion", buildVersion);
+						send(serverContainer, updateResponse);
+					}
+				}
+
+				break;
+			case REQUEST_SETTINGS:
+				Settings settings = manager.getSettings(gameId);
+				JsonObject settingsRequestResponse = new JsonObject();
+				settingsRequestResponse.addProperty("type", "settings");
+
+				if (settings != null) {
+					settingsRequestResponse.add("payload", gson.toJsonTree(settings));
+				}
+				settingsRequestResponse.addProperty("serverVersion", buildVersion);
+				send(session, new TextMessage(gson.toJson(settingsRequestResponse)));
+				break;
+			case SETTINGS:
+				// not "Permission(s) missing", clients undo their last game change on that error
+				if (permissions != null && !permissions.isSettings()) {
+					sendError(session, "Settings permission missing");
+				}
+
+				if (messageObject.get("payload") == null || messageObject.get("payload").isJsonNull()) {
+					sendError(session, "'payload' missing");
+				}
+
+				Settings settingsUpdate = gson.fromJson(messageObject.get("payload"), Settings.class);
+
+				if (settingsUpdate == null) {
+					sendError(session, "invalid settings payload");
+				}
+
+				if (manager.getSettings(gameId) == null) {
+					manager.createSettings(settingsUpdate, gameId);
+				} else {
+					manager.setSettings(settingsUpdate, gameId);
+				}
+
+				JsonObject settingsResponse = new JsonObject();
+				settingsResponse.addProperty("type", "settings");
+				settingsResponse.add("payload", gson.toJsonTree(settingsUpdate));
+				broadcast(gameId, session, settingsResponse);
+				break;
+			default:
+				sendError(session, "invalid message type");
+				break;
+		}
+	}
+
+	/**
+	 * Sends the game to all sessions of the game except {@code exclude}, each with
+	 * its own server flag.
+	 */
+	public void broadcastGame(long gameId, WebSocketSession exclude, String type, GameModel game,
+			JsonObject additional) {
+		WebSocketSessionContainer serverContainer = serverContainer(gameId);
+		game.setServer(false);
+		game.setServerPing(ping);
+		// serialized once, only the server flag differs per session
+		JsonObject payload = gson.toJsonTree(game).getAsJsonObject();
+		JsonObject response = new JsonObject();
+		response.addProperty("type", type);
+		response.add("payload", payload);
+		if (additional != null) {
+			additional.entrySet().forEach(entry -> response.add(entry.getKey(), entry.getValue()));
+		}
+		response.addProperty("serverVersion", buildVersion);
+		for (WebSocketSessionContainer container : webSocketSessions) {
+			if (container.getGameId() != gameId || container.isSession(exclude)) {
+				continue;
+			}
+			payload.addProperty("server", container == serverContainer);
+			send(container, response);
+		}
+	}
+
+	/**
+	 * Sends the message to all sessions of the game except {@code exclude}.
+	 */
+	public void broadcast(long gameId, WebSocketSession exclude, JsonObject message) {
+		message.addProperty("serverVersion", buildVersion);
+		for (WebSocketSessionContainer container : webSocketSessions) {
+			if (container.getGameId() == gameId && !container.isSession(exclude)) {
+				send(container, message);
 			}
 		}
-		return isServer;
+	}
+
+	private void send(WebSocketSessionContainer container, JsonObject message) {
+		try {
+			container.send(new TextMessage(gson.toJson(message)));
+		} catch (IOException | IllegalStateException e) {
+			// closed session, the others must still receive the message
+			if (debug) {
+				e.printStackTrace();
+			}
+		}
+	}
+
+	private void send(WebSocketSession session, TextMessage message) throws IOException {
+		WebSocketSessionContainer container = findContainer(session);
+		if (container != null) {
+			container.send(message);
+		} else {
+			session.sendMessage(message);
+		}
+	}
+
+	private WebSocketSessionContainer findContainer(WebSocketSession session) {
+		for (WebSocketSessionContainer container : webSocketSessions) {
+			if (container.isSession(session)) {
+				return container;
+			}
+		}
+		return null;
+	}
+
+	// the first session of a game is its server session
+	private WebSocketSessionContainer serverContainer(long gameId) {
+		for (WebSocketSessionContainer container : webSocketSessions) {
+			if (container.getGameId() == gameId) {
+				return container;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Assigns the session to the game and returns whether it is the first
+	 * (server) session of the game.
+	 */
+	public boolean isServerSession(WebSocketSession session, long gameId) {
+		boolean earlierSession = false;
+		for (WebSocketSessionContainer container : webSocketSessions) {
+			if (container.isSession(session)) {
+				container.setGameId(gameId);
+				return !earlierSession;
+			} else if (container.getGameId() == gameId) {
+				earlierSession = true;
+			}
+		}
+		return false;
 	}
 
 	protected void sendError(WebSocketSession session, String message) throws Exception {
@@ -663,7 +469,7 @@ public class MessageHandler extends TextWebSocketHandler {
 		error.addProperty("type", "error");
 		error.addProperty("message", message);
 		error.addProperty("serverVersion", buildVersion);
-		session.sendMessage(new TextMessage(gson.toJson(error)));
+		send(session, new TextMessage(gson.toJson(error)));
 		if (stop) {
 			throw new SendErrorException("Error: " + message);
 		}

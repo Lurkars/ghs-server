@@ -30,5 +30,7 @@ public class Permissions {
 	private boolean lootDeck = false;
 	@Required
 	private boolean party = false;
+	@Required
+	private boolean settings = false;
 
 }

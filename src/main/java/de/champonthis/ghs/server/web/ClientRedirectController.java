@@ -8,6 +8,8 @@ import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.servlet.view.RedirectView;
 
+import de.champonthis.ghs.server.util.GhsPaths;
+
 @Controller
 public class ClientRedirectController {
 
@@ -21,7 +23,7 @@ public class ClientRedirectController {
 			"Connection!=keep-alive, upgrade", "Connection!=keep-alive, Upgrade" })
 	public RedirectView redirectWithUsingRedirectView() {
 		Resource resource = resourceLoader.getResource(
-				"file:" + new File(System.getProperty("user.home"), ".ghs" + File.separator + "gloomhavensecretariat")
+				"file:" + GhsPaths.clientFolder()
 						.getAbsolutePath() + File.separator + "index.html");
 
 		if (resource.exists()) {
