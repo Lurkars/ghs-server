@@ -113,6 +113,16 @@ public class MessageHandler extends TextWebSocketHandler {
 					sendError(session, "game code too long!");
 				}
 
+				// a session stays with the first game code it used, clients reconnect to change it
+				WebSocketSessionContainer container = findContainer(session);
+				if (container != null) {
+					if (container.getGameCode() == null) {
+						container.setGameCode(gameCode);
+					} else if (!container.getGameCode().equals(gameCode)) {
+						sendError(session, "Game code changed, reconnect to use another game code");
+					}
+				}
+
 				MessageType type = messageType(session, messageObject);
 
 				GameCode gameCodeEntity = manager.getGameCode(gameCode);

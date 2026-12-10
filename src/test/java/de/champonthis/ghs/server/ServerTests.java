@@ -1511,4 +1511,57 @@ class ServerTests {
 		assertThat(JsonParser.parseString(resp.getBody()).getAsJsonObject().get("revision").getAsLong())
 				.isEqualTo(-1L);
 	}
+
+	/**
+	 * gloomhavensecretariat#907: a client that joined game P and then has its code
+	 * field changed to Q without reconnecting stamps its messages with Q. The socket
+	 * stays bound to the first code it used: a game update stamped with Q (with a
+	 * higher revision than Q's) must not replace Q's game, and the sender is told.
+	 */
+	@Test
+	void sessionCannotUpdateAnotherGameCode() throws Exception {
+		String otherCode = "other-" + UUID.randomUUID();
+
+		// group Q has a game with a character
+		TestHandler groupQ = connectAndRequestGame(otherCode, wsClient, wsUrl);
+		JsonObject gameQ = groupQ.waitForType("game", defaultTimeout).getAsJsonObject("payload").deepCopy();
+		long revisionQ = gameQ.get("revision").getAsLong() + 1;
+		gameQ.addProperty("revision", revisionQ);
+		JsonArray characters = new JsonArray();
+		characters.add(buildMinimalCharacter());
+		gameQ.add("characters", characters);
+		sendGameUpdate(groupQ.session, otherCode, gameQ);
+		Thread.sleep(200);
+		assertThat(storedGame(otherCode).getAsJsonArray("characters")).hasSize(1);
+
+		// group P's client joined P, then sends its own game stamped with Q
+		TestHandler groupP = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject gameP = groupP.waitForType("game", defaultTimeout).getAsJsonObject("payload").deepCopy();
+		gameP.addProperty("revision", revisionQ + 5);
+		gameP.add("characters", new JsonArray());
+		sendGameUpdate(groupP.session, otherCode, gameP);
+
+		JsonObject error = groupP.waitForType("error", defaultTimeout);
+		JsonObject storedQ = storedGame(otherCode);
+		assertThat(storedQ.getAsJsonArray("characters")).as("Q's characters").hasSize(1);
+		assertThat(storedQ.get("revision").getAsLong()).as("Q's revision").isEqualTo(revisionQ);
+		assertThat(groupQ.waitForType("game", shortTimeout)).as("Q receives no game from P's client").isNull();
+		assertThat(error).as("P's client is told its message was rejected").isNotNull();
+
+		// the socket still belongs to P
+		sendGameUpdate(groupP.session, gameCode, gameP);
+		Thread.sleep(200);
+		assertThat(storedGame(gameCode).get("revision").getAsLong()).isEqualTo(revisionQ + 5);
+
+		groupP.session.close();
+		groupQ.session.close();
+	}
+
+	private JsonObject storedGame(String code) {
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, code);
+		ResponseEntity<String> resp = restGet(restClient, "/game", headers);
+		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
+		return JsonParser.parseString(resp.getBody()).getAsJsonObject();
+	}
 }
