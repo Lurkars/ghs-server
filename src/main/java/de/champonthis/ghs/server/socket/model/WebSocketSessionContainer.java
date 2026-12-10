@@ -21,6 +21,9 @@ public class WebSocketSessionContainer {
 
 	@Setter
 	private volatile long gameId;
+	// the first game code the session used, a session cannot switch to another game
+	@Setter
+	private volatile String gameCode;
 	private final WebSocketSession session;
 	// sessions are written from several threads (websocket handlers, REST), the decorator serializes the sends
 	private final WebSocketSession sender;
