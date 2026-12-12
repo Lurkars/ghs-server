@@ -13,5 +13,7 @@ public class BuildingModel {
 	@Required
 	private String state;
 	private Boolean attacked;
+	private Integer operations;
+	private Integer operationsWeek;
 
 }
