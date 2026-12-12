@@ -33,6 +33,8 @@ public class Settings {
 	@Required
 	private boolean alwaysAllyAttackModifierDeck = false;
 	@Required
+	private boolean alwaysEnableEnhancements = false;
+	@Required
 	private boolean alwaysFhAdvantage = false;
 	@Required
 	private boolean alwaysFhEnhancements = false;

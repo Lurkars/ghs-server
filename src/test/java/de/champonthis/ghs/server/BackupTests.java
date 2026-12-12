@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -15,12 +16,14 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.server.ResponseStatusException;
 
+import de.champonthis.ghs.server.businesslogic.AccessGuard;
 import de.champonthis.ghs.server.controller.GameBackupController;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
@@ -59,10 +62,13 @@ class BackupTests {
 	}
 
 	@Test
-	void backupIsStoredInFolder() {
+	void backupIsStoredInFolder() throws IOException {
 		ResponseEntity<String> resp = post("/backup/ghs-autobackup.json");
 		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
-		assertThat(backupFolder.resolve("ghs-autobackup.json")).exists();
+		assertThat(backupFolder.resolve("ghs-autobackup.json")).hasContent("{}");
+		try (var files = Files.list(backupFolder)) {
+			assertThat(files.map(file -> file.getFileName().toString())).noneMatch(name -> name.endsWith(".tmp"));
+		}
 	}
 
 	@Test
@@ -82,8 +88,11 @@ class BackupTests {
 
 	@Test
 	void backupWithoutConfiguredTokenIsRejected() {
-		GameBackupController controller = new GameBackupController(backupFolder.toString(), "");
-		assertThatThrownBy(() -> controller.storeBackup(null, "unprotected.json", "{}"))
+		GameBackupController controller = new GameBackupController(backupFolder.toString(), "",
+				new AccessGuard(0, 10, 0));
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/backup/unprotected.json");
+		request.setContent("{}".getBytes(StandardCharsets.UTF_8));
+		assertThatThrownBy(() -> controller.storeBackup(null, "unprotected.json", request))
 				.isInstanceOf(ResponseStatusException.class)
 				.satisfies(e -> assertThat(((ResponseStatusException) e).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN));
 		assertThat(backupFolder.resolve("unprotected.json")).doesNotExist();

@@ -1,5 +1,8 @@
 package de.champonthis.ghs.server.controller;
 
+import java.io.IOException;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -7,11 +10,11 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.util.StreamUtils;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -23,6 +26,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import de.champonthis.ghs.server.businesslogic.AccessGuard;
 import de.champonthis.ghs.server.businesslogic.Manager;
 import de.champonthis.ghs.server.businesslogic.PermissionChecks;
 import de.champonthis.ghs.server.model.GameCharacterModel;
@@ -31,6 +35,7 @@ import de.champonthis.ghs.server.model.GameState;
 import de.champonthis.ghs.server.model.Identifier;
 import de.champonthis.ghs.server.model.Permissions;
 import de.champonthis.ghs.server.socket.MessageHandler;
+import jakarta.servlet.http.HttpServletRequest;
 
 @RestController
 @RequestMapping("game")
@@ -38,6 +43,7 @@ import de.champonthis.ghs.server.socket.MessageHandler;
 public class GameController {
 
 	private final Manager manager;
+	private final AccessGuard accessGuard;
 	private final Gson gson;
 	private final MessageHandler messageHandler;
 	private final boolean isPublic;
@@ -47,23 +53,33 @@ public class GameController {
 			@Value("${ghs-server.public:false}") boolean isPublic,
 			@Value("${ghs-server.ping:}") Integer ping,
 			Manager manager,
+			AccessGuard accessGuard,
 			Gson gson,
 			MessageHandler messageHandler) {
 		this.manager = manager;
+		this.accessGuard = accessGuard;
 		this.gson = gson;
 		this.messageHandler = messageHandler;
 		this.isPublic = isPublic;
 		this.ping = ping;
 	}
 
-	protected long getGameId(String gameCode, boolean create) {
+	protected long getGameId(String gameCode, boolean create, HttpServletRequest request) {
 		if (!StringUtils.hasText(gameCode)) {
 			throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+		} else if (gameCode.length() > 1024) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "game code too long");
+		}
+
+		String address = request.getRemoteAddr();
+		if (accessGuard.blocked(address)) {
+			throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS);
 		}
 
 		Long gameId = manager.getGameIdByGameCode(gameCode);
 
 		if (gameId == null) {
+			accessGuard.attempt(address);
 			// if first game code or public create new game for game code, only on requesting the game
 			if (create && (manager.countGameCodes() == 0 || isPublic)) {
 				gameId = manager.createGameForCode(gameCode, new GameModel());
@@ -73,6 +89,17 @@ public class GameController {
 		}
 
 		return gameId;
+	}
+
+	// read after the game code is checked, unauthorized requests never get buffered
+	private static String body(HttpServletRequest request) {
+		try {
+			Charset charset = request.getCharacterEncoding() != null ? Charset.forName(request.getCharacterEncoding())
+					: StandardCharsets.UTF_8;
+			return StreamUtils.copyToString(request.getInputStream(), charset);
+		} catch (IOException | IllegalArgumentException e) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid payload");
+		}
 	}
 
 	protected GameModel getGame(long gameId) {
@@ -88,27 +115,20 @@ public class GameController {
 	}
 
 	@GetMapping(produces = { MediaType.APPLICATION_JSON_VALUE })
-	public String requestGame(@RequestHeader(name = HttpHeaders.AUTHORIZATION) String gameCode) {
-		return gson.toJson(getGame(getGameId(gameCode, true)));
+	public String requestGame(@RequestHeader(name = HttpHeaders.AUTHORIZATION) String gameCode,
+			HttpServletRequest request) {
+		return gson.toJson(getGame(getGameId(gameCode, true, request)));
 	}
 
 	@PostMapping(produces = { MediaType.APPLICATION_JSON_VALUE })
 	public String updateGame(@RequestHeader(name = HttpHeaders.AUTHORIZATION) String gameCode,
-			@RequestParam Optional<Boolean> silent, @RequestBody String payload) {
+			@RequestParam Optional<Boolean> silent, HttpServletRequest request) {
 
-		if (!StringUtils.hasText(gameCode)) {
-			throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
-		} else if (gameCode.length() > 1024) {
-			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "game code too long");
-		}
-
-		long gameId = getGameId(gameCode, false);
+		long gameId = getGameId(gameCode, false, request);
 
 		Permissions permissions = manager.getPermissionsByGameCode(gameCode);
 
-		if (payload == null) {
-			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid game payload");
-		}
+		String payload = body(request);
 
 		synchronized (manager.gameLock(gameId)) {
 			return updateGame(gameId, permissions, payload, silent.isPresent() && silent.get());
@@ -177,19 +197,23 @@ public class GameController {
 		}
 	}
 
+	private static JsonObject parseObject(String payload) {
+		try {
+			return JsonParser.parseString(payload).getAsJsonObject();
+		} catch (RuntimeException e) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid payload");
+		}
+	}
+
 	@PostMapping(value = "/initiative", produces = { MediaType.APPLICATION_JSON_VALUE })
 	public String setInitiative(@RequestHeader(name = HttpHeaders.AUTHORIZATION) String gameCode,
-			@RequestBody String payload) {
+			HttpServletRequest request) {
 
-		long gameId = getGameId(gameCode, false);
+		long gameId = getGameId(gameCode, false, request);
 
 		Permissions permissions = manager.getPermissionsByGameCode(gameCode);
 
-		if (payload == null) {
-			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid game payload");
-		}
-
-		JsonObject data = JsonParser.parseString(payload).getAsJsonObject();
+		JsonObject data = parseObject(body(request));
 
 		if (!data.has("playerNumber") || !data.has("initiative")) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid game payload");
@@ -276,12 +300,16 @@ public class GameController {
 
 	@PostMapping(value = "/command")
 	public void remoteCommand(@RequestHeader(name = HttpHeaders.AUTHORIZATION) String gameCode,
-			@RequestBody String payload) {
+			HttpServletRequest request) {
 
-		Long gameId = manager.getGameIdByGameCode(gameCode);
-
-		if (gameId == null) {
-			throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "invalid authorization");
+		long gameId;
+		try {
+			gameId = getGameId(gameCode, false, request);
+		} catch (ResponseStatusException e) {
+			if (e.getStatusCode() == HttpStatus.FORBIDDEN) {
+				throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "invalid authorization");
+			}
+			throw e;
 		}
 
 		Permissions permissions = manager.getPermissionsByGameCode(gameCode);
@@ -290,11 +318,7 @@ public class GameController {
 			throw new ResponseStatusException(HttpStatus.FORBIDDEN, "missing permissions");
 		}
 
-		if (payload == null) {
-			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid game payload");
-		}
-
-		JsonObject data = JsonParser.parseString(payload).getAsJsonObject();
+		JsonObject data = parseObject(body(request));
 
 		if (!data.has("id")) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid command payload");

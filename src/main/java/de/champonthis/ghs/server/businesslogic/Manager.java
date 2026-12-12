@@ -1,6 +1,9 @@
 package de.champonthis.ghs.server.businesslogic;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.springframework.beans.factory.SmartInitializingSingleton;
@@ -29,12 +32,14 @@ public class Manager implements SmartInitializingSingleton {
 	private final SettingRepository settingRepository;
 	private final boolean gameCodesDump;
 	private final ConcurrentHashMap<Long, Object> gameLocks = new ConcurrentHashMap<>();
+	private final Map<Long, String> gameCache;
 
 	// far below 2^53, clients store revisions as javascript numbers and must still be able to increment them
 	public static final long MAX_REVISION = 1L << 50;
 
 	public Manager(
 			@Value("${ghs-server.gameCodesDump:true}") boolean gameCodesDump,
+			@Value("${ghs-server.gameCacheSize:50}") int gameCacheSize,
 			Gson gson,
 			GameRepository gameRepository,
 			GameCodeRepository gameCodeRepository,
@@ -44,6 +49,12 @@ public class Manager implements SmartInitializingSingleton {
 		this.gameCodeRepository = gameCodeRepository;
 		this.settingRepository = settingRepository;
 		this.gameCodesDump = gameCodesDump;
+		this.gameCache = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+			@Override
+			protected boolean removeEldestEntry(Map.Entry<Long, String> eldest) {
+				return size() > gameCacheSize;
+			}
+		});
 	}
 
 	@Override
@@ -146,29 +157,38 @@ public class Manager implements SmartInitializingSingleton {
 		return null;
 	}
 
+	// a new instance for each call, callers may modify it
 	public GameModel getGame(long id) {
-		Game game = gameRepository.findById(id).orElse(null);
+		String json = gameCache.get(id);
 
-		if (game != null && StringUtils.hasText(game.getGame())) {
-			return gson.fromJson(game.getGame(), GameModel.class);
+		if (json == null) {
+			Game game = gameRepository.findById(id).orElse(null);
+			if (game == null || !StringUtils.hasText(game.getGame())) {
+				return null;
+			}
+			json = game.getGame();
+
+			String cached = gameCache.putIfAbsent(id, json);
+			if (cached != null) {
+				json = cached;
+			}
 		}
 
-		return null;
+		return gson.fromJson(json, GameModel.class);
 	}
 
 	public Long createGame(GameModel gameModel) {
 		Game game = new Game();
 		game.setGame(gson.toJson(gameModel));
 		game = gameRepository.save(game);
+		gameCache.put(game.getId(), game.getGame());
 		return game.getId();
 	}
 
 	public void setGame(long id, GameModel gameModel) {
-		Game game = gameRepository.findById(id).orElse(null);
-
-		if (game != null) {
-			game.setGame(gson.toJson(gameModel));
-			gameRepository.save(game);
+		String json = gson.toJson(gameModel);
+		if (gameRepository.updateGame(id, json) > 0) {
+			gameCache.put(id, json);
 		}
 	}
 

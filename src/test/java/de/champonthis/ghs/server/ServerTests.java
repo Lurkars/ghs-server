@@ -9,8 +9,14 @@ import static de.champonthis.ghs.server.TestUtils.sendGameUpdate;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
@@ -20,6 +26,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
@@ -1298,6 +1305,21 @@ class ServerTests {
 		clientC.session.close();
 	}
 
+	@Test
+	void nextSessionBecomesServerSessionOnDisconnect() throws Exception {
+		TestHandler clientA = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		assertThat(serverFlag(clientA.waitForType("game", defaultTimeout))).isTrue();
+		TestHandler clientB = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		assertThat(serverFlag(clientB.waitForType("game", defaultTimeout))).isFalse();
+
+		clientA.session.close();
+		JsonObject update = clientB.waitForType("game-update", defaultTimeout);
+		assertThat(update).isNotNull();
+		assertThat(serverFlag(update)).isTrue();
+
+		clientB.session.close();
+	}
+
 	/**
 	 * A restricted code without character permissions must not be able to remove
 	 * a character.
@@ -1376,10 +1398,61 @@ class ServerTests {
 		assertThat(restPost(restClient, "/game", "{\"revision\":1}", headers).getStatusCode())
 				.isEqualTo(HttpStatus.FORBIDDEN);
 
+		// an invalid game code closes the session
+		long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(defaultTimeout);
+		while (handler.session.isOpen() && System.currentTimeMillis() < deadline) {
+			Thread.sleep(10);
+		}
+		assertThat(handler.session.isOpen()).isFalse();
+
 		// joining creates the game
-		handler.session.sendMessage(new TextMessage(requestGame(gameCode).toString()));
-		assertThat(handler.waitForType("game", defaultTimeout)).isNotNull();
-		handler.session.close();
+		TestHandler joining = new TestHandler();
+		joining.session = wsClient.execute(joining, wsUrl).get(5, TimeUnit.SECONDS);
+		joining.session.sendMessage(new TextMessage(requestGame(gameCode).toString()));
+		assertThat(joining.waitForType("game", defaultTimeout)).isNotNull();
+		joining.session.close();
+	}
+
+	/**
+	 * Games created while other games are updated must not fail on a locked sqlite
+	 * database.
+	 */
+	@Test
+	void concurrentlyCreatedAndUpdatedGamesAreStored() throws Exception {
+		int games = 20;
+		int updates = 5;
+		ExecutorService executor = Executors.newFixedThreadPool(games);
+		CountDownLatch start = new CountDownLatch(1);
+		try {
+			List<Future<List<HttpStatusCode>>> results = new ArrayList<>();
+			for (int i = 0; i < games; i++) {
+				String code = gameCode + "-" + i;
+				results.add(executor.submit(() -> {
+					HttpHeaders headers = new HttpHeaders();
+					headers.set(HttpHeaders.AUTHORIZATION, code);
+					start.await();
+					List<HttpStatusCode> statuses = new ArrayList<>();
+					ResponseEntity<String> created = restGet(restClient, "/game", headers);
+					statuses.add(created.getStatusCode());
+					if (created.getStatusCode() == HttpStatus.OK) {
+						JsonObject game = JsonParser.parseString(created.getBody()).getAsJsonObject();
+						long revision = game.get("revision").getAsLong();
+						for (int j = 1; j <= updates; j++) {
+							game.addProperty("revision", revision + j);
+							statuses.add(restPost(restClient, "/game", game.toString(), headers).getStatusCode());
+						}
+					}
+					return statuses;
+				}));
+			}
+			start.countDown();
+			for (Future<List<HttpStatusCode>> result : results) {
+				assertThat(result.get(defaultTimeout * 4, TimeUnit.SECONDS)).hasSize(updates + 1)
+						.containsOnly(HttpStatus.OK);
+			}
+		} finally {
+			executor.shutdownNow();
+		}
 	}
 
 	private static JsonObject requestGame(String code) {

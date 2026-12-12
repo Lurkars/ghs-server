@@ -1,6 +1,7 @@
 package de.champonthis.ghs.server.socket;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -21,6 +22,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import de.champonthis.ghs.server.businesslogic.AccessGuard;
 import de.champonthis.ghs.server.businesslogic.Manager;
 import de.champonthis.ghs.server.businesslogic.PermissionChecks;
 import de.champonthis.ghs.server.entity.GameCode;
@@ -40,6 +42,7 @@ public class MessageHandler extends TextWebSocketHandler {
 	private final List<WebSocketSessionContainer> webSocketSessions = new CopyOnWriteArrayList<>();
 
 	private final Manager manager;
+	private final AccessGuard accessGuard;
 	private final Gson gson;
 
 	private final String buildVersion;
@@ -53,8 +56,10 @@ public class MessageHandler extends TextWebSocketHandler {
 			@Value("${ghs-server.debug:false}") boolean debug,
 			@Value("${ghs-server.ping:}") Integer ping,
 			Manager manager,
+			AccessGuard accessGuard,
 			Gson gson) {
 		this.manager = manager;
+		this.accessGuard = accessGuard;
 		this.gson = gson;
 		this.buildVersion = buildVersion;
 		this.isPublic = isPublic;
@@ -75,15 +80,23 @@ public class MessageHandler extends TextWebSocketHandler {
 		if (closed == null) {
 			return;
 		}
-		webSocketSessions.remove(closed);
 		long gameId = closed.getGameId();
-		if (gameId != -1) {
+		boolean server = gameId != -1 && serverContainer(gameId) == closed;
+		webSocketSessions.remove(closed);
+		if (server) {
 			try {
-				// the server session might have changed
+				// only the next session becomes the server session, all others keep their flag
 				synchronized (manager.gameLock(gameId)) {
-					GameModel game = manager.getGame(gameId);
+					WebSocketSessionContainer next = serverContainer(gameId);
+					GameModel game = next != null ? manager.getGame(gameId) : null;
 					if (game != null) {
-						broadcastGame(gameId, null, "game-update", game, null);
+						game.setServer(true);
+						game.setServerPing(ping);
+						JsonObject response = new JsonObject();
+						response.addProperty("type", "game-update");
+						response.add("payload", gson.toJsonTree(game));
+						response.addProperty("serverVersion", buildVersion);
+						send(next, gson.toJson(response));
 					}
 				}
 			} catch (Exception e) {
@@ -98,6 +111,10 @@ public class MessageHandler extends TextWebSocketHandler {
 	public void handleMessage(WebSocketSession session, WebSocketMessage<?> message) throws Exception {
 		super.handleMessage(session, message);
 		if (message instanceof TextMessage textMessage) {
+			WebSocketSessionContainer container = findContainer(session);
+			if (container != null && container.isRejected()) {
+				return;
+			}
 			try {
 				JsonObject messageObject = JsonParser.parseString(textMessage.getPayload()).getAsJsonObject();
 
@@ -115,12 +132,19 @@ public class MessageHandler extends TextWebSocketHandler {
 
 				MessageType type = messageType(session, messageObject);
 
+				String address = address(session);
+				boolean joined = container != null && gameCode.equals(container.getGameCode());
+				if (!joined && accessGuard.blocked(address)) {
+					reject(session, container, "Too many invalid game codes, try again later");
+				}
+
 				GameCode gameCodeEntity = manager.getGameCode(gameCode);
 				Long gameId = gameCodeEntity != null ? gameCodeEntity.getGameId() : null;
 				Permissions permissions = manager.getPermissions(gameCodeEntity);
 
 				if (gameId == null) {
 					// if first game code or public create new game for game code, only clients joining a game create it
+					accessGuard.attempt(address);
 					if (type == MessageType.REQUEST_GAME && (manager.countGameCodes() == 0 || isPublic)) {
 						GameModel game = new GameModel();
 						if (messageObject.get("payload") != null && !messageObject.get("payload").isJsonNull()) {
@@ -133,8 +157,12 @@ public class MessageHandler extends TextWebSocketHandler {
 						// the code might have been created in the meantime
 						permissions = manager.getPermissionsByGameCode(gameCode);
 					} else {
-						sendError(session, "Invalid game code '" + gameCode + "'");
+						reject(session, container, "Invalid game code '" + gameCode + "'");
 					}
+				}
+
+				if (container != null) {
+					container.setGameCode(gameCode);
 				}
 
 				synchronized (manager.gameLock(gameId)) {
@@ -166,18 +194,25 @@ public class MessageHandler extends TextWebSocketHandler {
 
 	private void handleGameMessage(WebSocketSession session, JsonObject messageObject, MessageType type,
 			String gameCode, long gameId, Permissions permissions) throws Exception {
-		GameModel game = manager.getGame(gameId);
+		boolean server = isServerSession(session, gameId);
+		GameModel game = null;
 
-		if (game == null) {
-			sendError(session, "No game found for 'id=" + gameId + "'");
+		// ping and settings messages do not need the game
+		if (type == MessageType.GAME || type == MessageType.GAME_UNDO || type == MessageType.GAME_REDO
+				|| type == MessageType.GAME_UPDATE || type == MessageType.REQUEST_GAME) {
+			game = manager.getGame(gameId);
+
+			if (game == null) {
+				sendError(session, "No game found for 'id=" + gameId + "'");
+			}
+
+			if (game.getParty() == null) {
+				game.setParty(new Party());
+			}
+
+			game.setServer(server);
+			game.setServerPing(ping);
 		}
-
-		if (game.getParty() == null) {
-			game.setParty(new Party());
-		}
-
-		game.setServer(isServerSession(session, gameId));
-		game.setServerPing(ping);
 
 		switch (type) {
 			case ERROR:
@@ -383,12 +418,23 @@ public class MessageHandler extends TextWebSocketHandler {
 			additional.entrySet().forEach(entry -> response.add(entry.getKey(), entry.getValue()));
 		}
 		response.addProperty("serverVersion", buildVersion);
+		// serialized at most twice, with and without server flag
+		payload.addProperty("server", false);
+		String message = gson.toJson(response);
+		String serverMessage = null;
 		for (WebSocketSessionContainer container : webSocketSessions) {
 			if (container.getGameId() != gameId || container.isSession(exclude)) {
 				continue;
 			}
-			payload.addProperty("server", container == serverContainer);
-			send(container, response);
+			if (container == serverContainer) {
+				if (serverMessage == null) {
+					payload.addProperty("server", true);
+					serverMessage = gson.toJson(response);
+				}
+				send(container, serverMessage);
+			} else {
+				send(container, message);
+			}
 		}
 	}
 
@@ -405,8 +451,12 @@ public class MessageHandler extends TextWebSocketHandler {
 	}
 
 	private void send(WebSocketSessionContainer container, JsonObject message) {
+		send(container, gson.toJson(message));
+	}
+
+	private void send(WebSocketSessionContainer container, String message) {
 		try {
-			container.send(new TextMessage(gson.toJson(message)));
+			container.send(new TextMessage(message));
 		} catch (IOException | IllegalStateException e) {
 			// closed session, the others must still receive the message
 			if (debug) {
@@ -458,6 +508,33 @@ public class MessageHandler extends TextWebSocketHandler {
 			}
 		}
 		return false;
+	}
+
+	private static String address(WebSocketSession session) {
+		InetSocketAddress address = session.getRemoteAddress();
+		return address != null && address.getAddress() != null ? address.getAddress().getHostAddress() : "unknown";
+	}
+
+	/**
+	 * Rejects the session delayed and ignores its further messages, the delay
+	 * slows down guessing game codes without blocking a thread.
+	 */
+	private void reject(WebSocketSession session, WebSocketSessionContainer container, String message)
+			throws SendErrorException {
+		if (container != null) {
+			container.setRejected(true);
+		}
+		accessGuard.delayed(() -> {
+			try {
+				sendError(session, message, false);
+				session.close(CloseStatus.POLICY_VIOLATION);
+			} catch (Exception e) {
+				if (debug) {
+					e.printStackTrace();
+				}
+			}
+		});
+		throw new SendErrorException("Error: " + message);
 	}
 
 	protected void sendError(WebSocketSession session, String message) throws Exception {

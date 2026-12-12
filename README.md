@@ -82,7 +82,26 @@ A public server will accept any **Game Code** and create a game for it. The **Ga
 
 ### Limit request size
 
-By default, the size of HTTP requests (REST API and backups) is not limited. To limit it, for example on a public server, edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `ghs-server.maxRequestSize=<size>` (e.g. `10MB`). Larger requests are rejected. Websocket messages are not affected by this setting.
+By default, HTTP requests to the REST API are limited to `10MB`. To change the limit, edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `ghs-server.maxRequestSize=<size>` (e.g. `20MB`, `-1` disables the limit). Larger requests are rejected. Request bodies are only read after the **Game Code** is checked. Backups are not limited, they are written to disk directly after the authorization. Websocket messages are not affected by this setting.
+
+### Limit invalid Game Codes
+
+To protect **Game Codes** against guessing, each address can only use a limited number of unknown **Game Codes** (invalid codes and newly created games on a public server) within a time window, further attempts with a new **Game Code** are rejected until the window ends. Websocket connections already using a valid **Game Code** are not affected, all other requests of a blocked address are rejected, also with a valid **Game Code**. Invalid **Game Codes** on a websocket connection are answered with a delay and close the connection. Configure it in the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs`:
+
+```
+# attempts per address within the time window, 0 disables the limit
+ghs-server.codeAttemptLimit=20
+# time window in minutes
+ghs-server.codeAttemptMinutes=10
+# delay of the answer for an invalid Game Code in milliseconds
+ghs-server.codeAttemptDelay=1000
+```
+
+If the server runs behind a reverse proxy, all requests share the address of the proxy. Add `server.forward-headers-strategy=native` to use the client address of the `X-Forwarded-For` header.
+
+### Game cache
+
+The most recently used games are kept in memory to not read them from the database for each message. To change the number of cached games (default `50`), add `ghs-server.gameCacheSize=<count>` to the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs`.
 
 ### Forced client ping
 

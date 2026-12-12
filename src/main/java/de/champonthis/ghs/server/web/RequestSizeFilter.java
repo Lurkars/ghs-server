@@ -18,21 +18,22 @@ import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.HttpServletResponse;
 
 /**
- * Rejects request bodies larger than {@code ghs-server.maxRequestSize} (e.g.
- * {@code 10MB}), a negative size disables the limit.
+ * Rejects request bodies larger than {@code ghs-server.maxRequestSize}
+ * (default {@code 10MB}), a negative size disables the limit. Backups are not
+ * limited, they are streamed to disk after the authorization.
  */
 @Component
 public class RequestSizeFilter extends OncePerRequestFilter {
 
 	private final long maxRequestSize;
 
-	public RequestSizeFilter(@Value("${ghs-server.maxRequestSize:-1}") String maxRequestSize) {
+	public RequestSizeFilter(@Value("${ghs-server.maxRequestSize:10MB}") String maxRequestSize) {
 		this.maxRequestSize = DataSize.parse(maxRequestSize.trim()).toBytes();
 	}
 
 	@Override
 	protected boolean shouldNotFilter(HttpServletRequest request) {
-		return maxRequestSize < 0;
+		return maxRequestSize < 0 || request.getServletPath().startsWith("/backup/");
 	}
 
 	@Override
