@@ -130,10 +130,14 @@ public class MessageHandler extends TextWebSocketHandler {
 					sendError(session, "game code too long!");
 				}
 
+				boolean joined = container != null && container.getGameCode() != null;
+				if (joined && !container.getGameCode().equals(gameCode)) {
+					sendError(session, "Game code changed, reconnect to use another game code");
+				}
+
 				MessageType type = messageType(session, messageObject);
 
 				String address = address(session);
-				boolean joined = container != null && gameCode.equals(container.getGameCode());
 				if (!joined && accessGuard.blocked(address)) {
 					reject(session, container, "Too many invalid game codes, try again later");
 				}
@@ -161,7 +165,7 @@ public class MessageHandler extends TextWebSocketHandler {
 					}
 				}
 
-				if (container != null) {
+				if (container != null && !joined) {
 					container.setGameCode(gameCode);
 				}
 
