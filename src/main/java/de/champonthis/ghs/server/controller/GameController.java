@@ -160,6 +160,10 @@ public class GameController {
 				throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
 						"invalid revision: " + gameUpdate.getRevision());
 			} else if (Objects.equals(gameUpdate.getRevision(), game.getRevision())) {
+				if (!manager.sameState(game, gameUpdate)) {
+					throw new ResponseStatusException(HttpStatus.CONFLICT,
+							"conflicting revision: " + gameUpdate.getRevision());
+				}
 				game.setPlaySeconds(gameUpdate.getPlaySeconds());
 				gameUpdate = game;
 			} else if (gameUpdate.getRevision() < game.getRevision()) {

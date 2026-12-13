@@ -16,6 +16,9 @@ public enum MessageType {
 	@SerializedName("game-update")
 	GAME_UPDATE,
 
+	@SerializedName("game-patch")
+	GAME_PATCH,
+
 	@SerializedName("permissions")
 	PERMISSIONS,
 

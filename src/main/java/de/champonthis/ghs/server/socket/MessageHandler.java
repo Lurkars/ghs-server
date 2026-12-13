@@ -18,11 +18,15 @@ import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 
 import de.champonthis.ghs.server.businesslogic.AccessGuard;
+import de.champonthis.ghs.server.businesslogic.JsonPatch;
+import de.champonthis.ghs.server.businesslogic.JsonPatch.JsonPatchException;
 import de.champonthis.ghs.server.businesslogic.Manager;
 import de.champonthis.ghs.server.businesslogic.PermissionChecks;
 import de.champonthis.ghs.server.entity.GameCode;
@@ -203,7 +207,7 @@ public class MessageHandler extends TextWebSocketHandler {
 
 		// ping and settings messages do not need the game
 		if (type == MessageType.GAME || type == MessageType.GAME_UNDO || type == MessageType.GAME_REDO
-				|| type == MessageType.GAME_UPDATE || type == MessageType.REQUEST_GAME) {
+				|| type == MessageType.GAME_UPDATE || type == MessageType.GAME_PATCH || type == MessageType.REQUEST_GAME) {
 			game = manager.getGame(gameId);
 
 			if (game == null) {
@@ -242,9 +246,12 @@ public class MessageHandler extends TextWebSocketHandler {
 					sendError(session, "invalid game payload");
 				}
 
+				boolean rejected = false;
 				if (!Manager.validRevision(gameUpdate.getRevision())) {
 					sendError(session, "invalid revision");
 				} else if (Objects.equals(gameUpdate.getRevision(), game.getRevision())) {
+					// same revision with another state: the update crossed another client's update
+					rejected = !manager.sameState(game, gameUpdate);
 					game.setPlaySeconds(gameUpdate.getPlaySeconds());
 					gameUpdate = game;
 				} else if (gameUpdate.getRevision() < game.getRevision()) {
@@ -268,6 +275,79 @@ public class MessageHandler extends TextWebSocketHandler {
 				undoInfo.add("undolength", messageObject.get("undolength"));
 				broadcastGame(gameId, session, type.toString().toLowerCase(Locale.ROOT).replace('_', '-'), gameUpdate,
 						undoInfo);
+
+				if (rejected) {
+					sendRejected(session, gameUpdate, server, null, null);
+				}
+				break;
+			case GAME_PATCH:
+				if (messageObject.get("payload") == null || !messageObject.get("payload").isJsonArray()) {
+					sendError(session, "'payload' missing");
+				}
+
+				String kind = messageObject.has("kind") && !messageObject.get("kind").isJsonNull()
+						? messageObject.get("kind").getAsString()
+						: "game";
+				if (!List.of("game", "game-undo", "game-redo").contains(kind)) {
+					sendError(session, "invalid kind");
+				}
+				JsonElement seq = messageObject.get("seq");
+
+				GameModel patched;
+				try {
+					patched = gson.fromJson(
+							JsonPatch.apply(gson.toJsonTree(game), messageObject.get("payload").getAsJsonArray()),
+							GameModel.class);
+				} catch (JsonPatchException | JsonParseException e) {
+					sendRejected(session, game, server, seq, "conflict");
+					break;
+				}
+
+				long revision = game.getRevision() + 1;
+				JsonElement gameRevision = messageObject.get("gameRevision");
+				if (gameRevision != null && gameRevision.isJsonPrimitive()
+						&& gameRevision.getAsJsonPrimitive().isNumber()) {
+					revision = Math.max(revision, gameRevision.getAsLong());
+				}
+				if (!Manager.validRevision(revision)) {
+					sendError(session, "invalid revision");
+				}
+				patched.setRevision(revision);
+				JsonElement revisionOffset = messageObject.get("revisionOffset");
+				if (revisionOffset != null && revisionOffset.isJsonPrimitive()
+						&& revisionOffset.getAsJsonPrimitive().isNumber()) {
+					patched.setRevisionOffset(revisionOffset.getAsInt());
+				}
+				JsonElement playSeconds = messageObject.get("playSeconds");
+				if (playSeconds != null && playSeconds.isJsonPrimitive()
+						&& playSeconds.getAsJsonPrimitive().isNumber()) {
+					patched.setPlaySeconds(playSeconds.getAsLong());
+				}
+
+				if (permissions != null) {
+					String permissionError = PermissionChecks.check(permissions, game, patched, gson);
+					if (permissionError != null) {
+						sendRejected(session, game, server, seq, "permission");
+						sendError(session, permissionError);
+					}
+				}
+
+				patched.setServer(false);
+				patched.setServerPing(ping);
+				manager.setGame(gameId, patched);
+
+				JsonObject patchUndoInfo = new JsonObject();
+				patchUndoInfo.add("undoinfo", messageObject.get("undoinfo"));
+				patchUndoInfo.add("revision", messageObject.get("revision"));
+				patchUndoInfo.add("undolength", messageObject.get("undolength"));
+				broadcastGame(gameId, session, kind, patched, patchUndoInfo);
+
+				JsonObject ack = new JsonObject();
+				ack.addProperty("type", "game-patch-ack");
+				ack.add("seq", seq);
+				ack.addProperty("revision", revision);
+				ack.addProperty("serverVersion", buildVersion);
+				send(session, new TextMessage(gson.toJson(ack)));
 				break;
 			case GAME_UPDATE:
 				if (messageObject.get("payload") == null || messageObject.get("payload").isJsonNull()) {
@@ -339,6 +419,9 @@ public class MessageHandler extends TextWebSocketHandler {
 				JsonObject gameResponse = new JsonObject();
 				gameResponse.addProperty("type", "game");
 				gameResponse.add("payload", gson.toJsonTree(game));
+				JsonArray capabilities = new JsonArray();
+				capabilities.add("game-patch");
+				gameResponse.add("capabilities", capabilities);
 				gameResponse.addProperty("serverVersion", buildVersion);
 				send(session, new TextMessage(gson.toJson(gameResponse)));
 
@@ -539,6 +622,25 @@ public class MessageHandler extends TextWebSocketHandler {
 			}
 		});
 		throw new SendErrorException("Error: " + message);
+	}
+
+	// the current game for a sender whose update was not applied
+	private void sendRejected(WebSocketSession session, GameModel game, boolean server, JsonElement seq,
+			String reason) throws IOException {
+		JsonObject payload = gson.toJsonTree(game).getAsJsonObject();
+		payload.addProperty("server", server);
+		JsonObject response = new JsonObject();
+		response.addProperty("type", "game");
+		response.add("payload", payload);
+		response.addProperty("rejected", true);
+		if (seq != null) {
+			response.add("seq", seq);
+		}
+		if (reason != null) {
+			response.addProperty("reason", reason);
+		}
+		response.addProperty("serverVersion", buildVersion);
+		send(session, new TextMessage(gson.toJson(response)));
 	}
 
 	protected void sendError(WebSocketSession session, String message) throws Exception {

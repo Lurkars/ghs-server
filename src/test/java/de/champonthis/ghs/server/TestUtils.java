@@ -65,6 +65,25 @@ public class TestUtils {
 		session.sendMessage(new TextMessage(msg.toString()));
 	}
 
+	public static void sendGamePatch(WebSocketSession session, String code, JsonArray patch, int seq, String kind)
+			throws IOException {
+		JsonObject msg = new JsonObject();
+		msg.addProperty("type", "game-patch");
+		msg.addProperty("code", code);
+		msg.addProperty("kind", kind);
+		msg.addProperty("seq", seq);
+		msg.add("payload", patch);
+		JsonArray undoInfo = new JsonArray();
+		undoInfo.add("patchTest");
+		msg.add("undoinfo", undoInfo);
+		msg.addProperty("revision", 3);
+		session.sendMessage(new TextMessage(msg.toString()));
+	}
+
+	public static JsonArray patch(String json) {
+		return JsonParser.parseString(json).getAsJsonArray();
+	}
+
 	/**
 	 * Builds a minimal GameCharacterModel JSON with all @Required fields populated
 	 * so that the server can serialize it back without validation errors.

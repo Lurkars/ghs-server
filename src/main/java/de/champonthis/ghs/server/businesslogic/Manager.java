@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 
 import de.champonthis.ghs.server.entity.Game;
 import de.champonthis.ghs.server.entity.GameCode;
@@ -33,6 +34,9 @@ public class Manager implements SmartInitializingSingleton {
 	private final boolean gameCodesDump;
 	private final ConcurrentHashMap<Long, Object> gameLocks = new ConcurrentHashMap<>();
 	private final Map<Long, String> gameCache;
+
+	private static final List<String> SAME_STATE_IGNORED = List.of("revision", "revisionOffset", "playSeconds",
+			"server", "serverPing");
 
 	// far below 2^53, clients store revisions as javascript numbers and must still be able to increment them
 	public static final long MAX_REVISION = 1L << 50;
@@ -100,6 +104,16 @@ public class Manager implements SmartInitializingSingleton {
 
 	public static boolean validRevision(Long revision) {
 		return revision != null && revision <= MAX_REVISION;
+	}
+
+	public boolean sameState(GameModel game, GameModel other) {
+		JsonObject gameJson = gson.toJsonTree(game).getAsJsonObject();
+		JsonObject otherJson = gson.toJsonTree(other).getAsJsonObject();
+		SAME_STATE_IGNORED.forEach(key -> {
+			gameJson.remove(key);
+			otherJson.remove(key);
+		});
+		return gameJson.equals(otherJson);
 	}
 
 	// guards read-check-write of a game, concurrent updates with the same revision must not both be accepted

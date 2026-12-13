@@ -3,8 +3,10 @@ package de.champonthis.ghs.server;
 import static de.champonthis.ghs.server.TestUtils.assertRevisionViaRest;
 import static de.champonthis.ghs.server.TestUtils.buildMinimalCharacter;
 import static de.champonthis.ghs.server.TestUtils.connectAndRequestGame;
+import static de.champonthis.ghs.server.TestUtils.patch;
 import static de.champonthis.ghs.server.TestUtils.restGet;
 import static de.champonthis.ghs.server.TestUtils.restPost;
+import static de.champonthis.ghs.server.TestUtils.sendGamePatch;
 import static de.champonthis.ghs.server.TestUtils.sendGameUpdate;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -108,9 +110,10 @@ class ServerTests {
 
 	/**
 	 * When a client sends a game payload whose revision equals the server's current
-	 * revision, the server treats it as a time-sync (ping): it updates playSeconds
-	 * but does not store the payload's other fields, and does not advance the
-	 * revision.
+	 * revision, the server only takes its playSeconds: it does not store the
+	 * payload's other fields and does not advance the revision. A payload with
+	 * another state crossed another client's update, so the sender gets the
+	 * current game back, marked as rejected.
 	 */
 	@Test
 	void sameRevisionUpdateOnlyRefreshesPlaySeconds() throws Exception {
@@ -126,14 +129,16 @@ class ServerTests {
 
 		// Send with the same revision, a changed playSeconds, and a changed round
 		long updatedPlaySeconds = originalPlaySeconds + 60;
-		payload.addProperty("revision", revision); // same — ping
+		payload.addProperty("revision", revision);
 		payload.addProperty("playSeconds", updatedPlaySeconds);
 		payload.addProperty("round", originalRound + 5); // must be ignored
 		sendGameUpdate(handler.session, gameCode, payload);
 
-		// Wait for the server to process the ping, then verify via REST GET
-		// (synchronous)
-		Thread.sleep(300);
+		JsonObject rejected = handler.waitForType("game", defaultTimeout);
+		assertThat(rejected).as("Sender must get the current game back").isNotNull();
+		assertThat(rejected.get("rejected").getAsBoolean()).isTrue();
+		assertThat(rejected.getAsJsonObject("payload").get("round").getAsInt()).isEqualTo(originalRound);
+		assertThat(rejected.getAsJsonObject("payload").get("revision").getAsLong()).isEqualTo(revision);
 
 		HttpHeaders headers = new HttpHeaders();
 		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
@@ -153,6 +158,177 @@ class ServerTests {
 				.isEqualTo(originalRound);
 
 		handler.session.close();
+	}
+
+	/**
+	 * A same revision update with the server's state (only playSeconds changed)
+	 * is a time-sync, the sender gets nothing back.
+	 */
+	@Test
+	void sameRevisionPingIsNotRejected() throws Exception {
+		TestHandler handler = connectAndRequestGame(gameCode, wsClient, wsUrl);
+
+		JsonObject game = handler.waitForType("game", defaultTimeout);
+		assertThat(game).isNotNull();
+
+		JsonObject payload = game.getAsJsonObject("payload").deepCopy();
+		long playSeconds = payload.get("playSeconds").getAsLong() + 60;
+		payload.addProperty("playSeconds", playSeconds);
+		payload.addProperty("server", false);
+		sendGameUpdate(handler.session, gameCode, payload);
+
+		assertThat(handler.waitForType("game", shortTimeout)).as("A ping must not be rejected").isNull();
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
+		ResponseEntity<String> resp = restGet(restClient, "/game", headers);
+		assertThat(JsonParser.parseString(resp.getBody()).getAsJsonObject().get("playSeconds").getAsLong())
+				.isEqualTo(playSeconds);
+
+		handler.session.close();
+	}
+
+	/**
+	 * A REST update with the server's revision but another state is a conflict.
+	 */
+	@Test
+	void sameRevisionRestUpdateWithOtherStateConflicts() throws Exception {
+		TestHandler handler = connectAndRequestGame(gameCode, wsClient, wsUrl);
+
+		JsonObject game = handler.waitForType("game", defaultTimeout);
+		assertThat(game).isNotNull();
+
+		JsonObject payload = game.getAsJsonObject("payload").deepCopy();
+		int round = payload.get("round").getAsInt();
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
+		headers.setContentType(MediaType.APPLICATION_JSON);
+		ResponseEntity<String> samePing = restPost(restClient, "/game", payload.toString(), headers);
+		assertThat(samePing.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+		payload.addProperty("round", round + 1);
+		ResponseEntity<String> conflict = restPost(restClient, "/game", payload.toString(), headers);
+		assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+
+		ResponseEntity<String> resp = restGet(restClient, "/game", headers);
+		assertThat(JsonParser.parseString(resp.getBody()).getAsJsonObject().get("round").getAsInt()).isEqualTo(round);
+
+		handler.session.close();
+	}
+
+	@Test
+	void requestGameAnnouncesPatchCapability() throws Exception {
+		TestHandler handler = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject game = handler.waitForType("game", defaultTimeout);
+		assertThat(game.getAsJsonArray("capabilities").toString()).contains("game-patch");
+		handler.session.close();
+	}
+
+	/**
+	 * A patch is applied onto the server's game as the next revision: the sender
+	 * gets an ack, the other clients get the whole game as before.
+	 */
+	@Test
+	void gamePatchIsAppliedAndBroadcast() throws Exception {
+		TestHandler clientA = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject game = clientA.waitForType("game", defaultTimeout).getAsJsonObject("payload");
+		TestHandler clientB = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		clientB.waitForType("game", defaultTimeout);
+		long revision = game.get("revision").getAsLong();
+		int round = game.get("round").getAsInt();
+
+		sendGamePatch(clientA.session, gameCode, patch("[{\"op\": \"test\", \"path\": \"/round\", \"value\": " + round
+				+ "}, {\"op\": \"replace\", \"path\": \"/round\", \"value\": " + (round + 5) + "}]"), 1, "game");
+
+		JsonObject ack = clientA.waitForType("game-patch-ack", defaultTimeout);
+		assertThat(ack.get("seq").getAsInt()).isEqualTo(1);
+		assertThat(ack.get("revision").getAsLong()).isEqualTo(revision + 1);
+
+		JsonObject broadcast = clientB.waitForType("game", defaultTimeout);
+		assertThat(broadcast.getAsJsonObject("payload").get("round").getAsInt()).isEqualTo(round + 5);
+		assertThat(broadcast.getAsJsonObject("payload").get("revision").getAsLong()).isEqualTo(revision + 1);
+		assertThat(broadcast.getAsJsonArray("undoinfo").get(0).getAsString()).isEqualTo("patchTest");
+		assertThat(clientA.waitForType("game", shortTimeout)).as("Sender gets no game").isNull();
+
+		assertRevisionViaRest(gameCode, revision + 1, restClient);
+		clientA.session.close();
+		clientB.session.close();
+	}
+
+	@Test
+	void conflictingGamePatchIsRejected() throws Exception {
+		TestHandler clientA = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject game = clientA.waitForType("game", defaultTimeout).getAsJsonObject("payload");
+		TestHandler clientB = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		clientB.waitForType("game", defaultTimeout);
+		long revision = game.get("revision").getAsLong();
+		int round = game.get("round").getAsInt();
+
+		sendGamePatch(clientA.session, gameCode, patch("[{\"op\": \"test\", \"path\": \"/round\", \"value\": " + (round + 1)
+				+ "}, {\"op\": \"replace\", \"path\": \"/round\", \"value\": " + (round + 5) + "}]"), 7, "game");
+
+		JsonObject rejected = clientA.waitForType("game", defaultTimeout);
+		assertThat(rejected.get("rejected").getAsBoolean()).isTrue();
+		assertThat(rejected.get("seq").getAsInt()).isEqualTo(7);
+		assertThat(rejected.get("reason").getAsString()).isEqualTo("conflict");
+		assertThat(rejected.getAsJsonObject("payload").get("round").getAsInt()).isEqualTo(round);
+		assertThat(clientB.waitForType("game", shortTimeout)).as("Nothing changed for others").isNull();
+
+		assertRevisionViaRest(gameCode, revision, restClient);
+		clientA.session.close();
+		clientB.session.close();
+	}
+
+	/**
+	 * Two patches built on the same game, changing different fields, both land.
+	 */
+	@Test
+	void crossingGamePatchesOfDifferentFieldsBothApply() throws Exception {
+		TestHandler clientA = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject game = clientA.waitForType("game", defaultTimeout).getAsJsonObject("payload");
+		TestHandler clientB = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		clientB.waitForType("game", defaultTimeout);
+		long revision = game.get("revision").getAsLong();
+		int round = game.get("round").getAsInt();
+		int level = game.get("level").getAsInt();
+
+		sendGamePatch(clientA.session, gameCode, patch("[{\"op\": \"test\", \"path\": \"/round\", \"value\": " + round
+				+ "}, {\"op\": \"replace\", \"path\": \"/round\", \"value\": " + (round + 1) + "}]"), 1, "game");
+		sendGamePatch(clientB.session, gameCode, patch("[{\"op\": \"test\", \"path\": \"/level\", \"value\": " + level
+				+ "}, {\"op\": \"replace\", \"path\": \"/level\", \"value\": " + (level + 2) + "}]"), 1, "game");
+
+		assertThat(clientA.waitForType("game-patch-ack", defaultTimeout)).isNotNull();
+		assertThat(clientB.waitForType("game-patch-ack", defaultTimeout)).isNotNull();
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
+		JsonObject result = JsonParser.parseString(restGet(restClient, "/game", headers).getBody()).getAsJsonObject();
+		assertThat(result.get("round").getAsInt()).isEqualTo(round + 1);
+		assertThat(result.get("level").getAsInt()).isEqualTo(level + 2);
+		assertThat(result.get("revision").getAsLong()).isEqualTo(revision + 2);
+
+		clientA.session.close();
+		clientB.session.close();
+	}
+
+	@Test
+	void gamePatchKeepsTheKindOfChangeForOthers() throws Exception {
+		TestHandler clientA = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject game = clientA.waitForType("game", defaultTimeout).getAsJsonObject("payload");
+		TestHandler clientB = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		clientB.waitForType("game", defaultTimeout);
+		int round = game.get("round").getAsInt();
+
+		sendGamePatch(clientA.session, gameCode,
+				patch("[{\"op\": \"replace\", \"path\": \"/round\", \"value\": " + (round + 1) + "}]"), 1, "game-undo");
+
+		JsonObject undo = clientB.waitForType("game-undo", defaultTimeout);
+		assertThat(undo).isNotNull();
+		assertThat(undo.get("revision").getAsInt()).isEqualTo(3);
+
+		clientA.session.close();
+		clientB.session.close();
 	}
 
 	/**
