@@ -13,6 +13,7 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
@@ -24,6 +25,7 @@ import de.champonthis.ghs.server.TestUtils.TestHandler;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
 		"ghs-server.codeAttemptLimit=3", "ghs-server.codeAttemptDelay=0" })
 @ActiveProfiles("test")
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
 class CodeAttemptLimitTests {
 
 	@LocalServerPort
@@ -76,6 +78,33 @@ class CodeAttemptLimitTests {
 		joined.session.sendMessage(new TextMessage(message("ping", gameCode).toString()));
 		assertThat(joined.waitForType("ping", 5)).isNotNull();
 		joined.session.close();
+	}
+
+	@Test
+	void permissionCodesOfOtherGamesCountAsAttempts() throws Exception {
+		StandardWebSocketClient client = new StandardWebSocketClient();
+		String wsUrl = "ws://localhost:" + port + "/";
+		String otherCode = "other-" + UUID.randomUUID();
+		TestHandler other = connectAndRequestGame(otherCode, client, wsUrl);
+		assertThat(other.waitForType("game", 5)).isNotNull();
+		String gameCode = "limit-" + UUID.randomUUID();
+		TestHandler admin = connectAndRequestGame(gameCode, client, wsUrl);
+		assertThat(admin.waitForType("game", 5)).isNotNull();
+
+		JsonObject permissionsPayload = new JsonObject();
+		permissionsPayload.addProperty("code", otherCode);
+		permissionsPayload.add("permissions", new JsonObject());
+		JsonObject permissions = message("permissions", gameCode);
+		permissions.add("payload", permissionsPayload);
+
+		admin.session.sendMessage(new TextMessage(permissions.toString()));
+		assertThat(admin.waitForType("error", 5).get("message").getAsString())
+				.isEqualTo("'game code' already in use");
+		admin.session.sendMessage(new TextMessage(permissions.toString()));
+		assertThat(admin.waitForType("error", 5).get("message").getAsString())
+				.startsWith("Too many invalid game codes");
+
+		other.session.close();
 	}
 
 }

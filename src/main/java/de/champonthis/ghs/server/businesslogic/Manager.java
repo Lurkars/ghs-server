@@ -1,15 +1,16 @@
 package de.champonthis.ghs.server.businesslogic;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
+import org.springframework.util.unit.DataSize;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
@@ -32,7 +33,9 @@ public class Manager implements SmartInitializingSingleton {
 	private final GameCodeRepository gameCodeRepository;
 	private final SettingRepository settingRepository;
 	private final boolean gameCodesDump;
-	private final ConcurrentHashMap<Long, Object> gameLocks = new ConcurrentHashMap<>();
+	private final int maxMessageSize;
+	// a fixed number of locks instead of one per game ever used, games sharing a lock only wait for each other
+	private final Object[] gameLocks = new Object[256];
 	private final Map<Long, String> gameCache;
 
 	private static final List<String> SAME_STATE_IGNORED = List.of("revision", "revisionOffset", "playSeconds",
@@ -40,10 +43,12 @@ public class Manager implements SmartInitializingSingleton {
 
 	// far below 2^53, clients store revisions as javascript numbers and must still be able to increment them
 	public static final long MAX_REVISION = 1L << 50;
+	public static final long MAX_REVISION_STEP = 100000;
 
 	public Manager(
-			@Value("${ghs-server.gameCodesDump:true}") boolean gameCodesDump,
+			@Value("${ghs-server.gameCodesDump:false}") boolean gameCodesDump,
 			@Value("${ghs-server.gameCacheSize:50}") int gameCacheSize,
+			@Value("${ghs-server.maxMessageSize:1MB}") DataSize maxMessageSize,
 			Gson gson,
 			GameRepository gameRepository,
 			GameCodeRepository gameCodeRepository,
@@ -53,6 +58,8 @@ public class Manager implements SmartInitializingSingleton {
 		this.gameCodeRepository = gameCodeRepository;
 		this.settingRepository = settingRepository;
 		this.gameCodesDump = gameCodesDump;
+		this.maxMessageSize = (int) Math.min(Integer.MAX_VALUE, maxMessageSize.toBytes());
+		Arrays.setAll(gameLocks, i -> new Object());
 		this.gameCache = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
 			@Override
 			protected boolean removeEldestEntry(Map.Entry<Long, String> eldest) {
@@ -102,8 +109,17 @@ public class Manager implements SmartInitializingSingleton {
 		return gameCodeRepository.count();
 	}
 
+	public long countGameCodes(long gameId) {
+		return gameCodeRepository.countByGameId(gameId);
+	}
+
 	public static boolean validRevision(Long revision) {
 		return revision != null && revision <= MAX_REVISION;
+	}
+
+	// one update cannot move the revision far ahead, otherwise a single client could push it to the maximum
+	public static long limitRevision(long revision, long current) {
+		return Math.min(revision, current + MAX_REVISION_STEP);
 	}
 
 	public boolean sameState(GameModel game, GameModel other) {
@@ -118,7 +134,17 @@ public class Manager implements SmartInitializingSingleton {
 
 	// guards read-check-write of a game, concurrent updates with the same revision must not both be accepted
 	public Object gameLock(long gameId) {
-		return gameLocks.computeIfAbsent(gameId, id -> new Object());
+		return gameLocks[Math.floorMod(gameId, gameLocks.length)];
+	}
+
+	public int getMaxMessageSize() {
+		return maxMessageSize;
+	}
+
+	public static class GameTooLargeException extends RuntimeException {
+		public GameTooLargeException() {
+			super("game too large");
+		}
 	}
 
 	// creates the game only once, even if several clients connect with a new code at the same time
@@ -165,10 +191,11 @@ public class Manager implements SmartInitializingSingleton {
 
 	// null for the root game code without restrictions
 	public Permissions getPermissions(GameCode gameCode) {
-		if (gameCode != null && StringUtils.hasText(gameCode.getJsonPath())) {
-			return gson.fromJson(gameCode.getJsonPath(), Permissions.class);
-		}
-		return null;
+		return getPermissions(gameCode != null ? gameCode.getJsonPath() : null);
+	}
+
+	public Permissions getPermissions(String json) {
+		return StringUtils.hasText(json) ? gson.fromJson(json, Permissions.class) : null;
 	}
 
 	// a new instance for each call, callers may modify it
@@ -191,16 +218,25 @@ public class Manager implements SmartInitializingSingleton {
 		return gson.fromJson(json, GameModel.class);
 	}
 
+	// clients send the whole game in a message (e.g. on connect), larger games could not be synced
+	private String json(GameModel gameModel) {
+		String json = gson.toJson(gameModel);
+		if (json.length() > maxMessageSize) {
+			throw new GameTooLargeException();
+		}
+		return json;
+	}
+
 	public Long createGame(GameModel gameModel) {
 		Game game = new Game();
-		game.setGame(gson.toJson(gameModel));
+		game.setGame(json(gameModel));
 		game = gameRepository.save(game);
 		gameCache.put(game.getId(), game.getGame());
 		return game.getId();
 	}
 
 	public void setGame(long id, GameModel gameModel) {
-		String json = gson.toJson(gameModel);
+		String json = json(gameModel);
 		if (gameRepository.updateGame(id, json) > 0) {
 			gameCache.put(id, json);
 		}

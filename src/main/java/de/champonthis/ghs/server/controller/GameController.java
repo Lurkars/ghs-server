@@ -28,6 +28,7 @@ import com.google.gson.JsonParser;
 
 import de.champonthis.ghs.server.businesslogic.AccessGuard;
 import de.champonthis.ghs.server.businesslogic.Manager;
+import de.champonthis.ghs.server.businesslogic.Manager.GameTooLargeException;
 import de.champonthis.ghs.server.businesslogic.PermissionChecks;
 import de.champonthis.ghs.server.model.GameCharacterModel;
 import de.champonthis.ghs.server.model.GameModel;
@@ -79,7 +80,9 @@ public class GameController {
 		Long gameId = manager.getGameIdByGameCode(gameCode);
 
 		if (gameId == null) {
-			accessGuard.attempt(address);
+			if (!accessGuard.attempt(address)) {
+				throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS);
+			}
 			// if first game code or public create new game for game code, only on requesting the game
 			if (create && (manager.countGameCodes() == 0 || isPublic)) {
 				gameId = manager.createGameForCode(gameCode, new GameModel());
@@ -169,6 +172,8 @@ public class GameController {
 			} else if (gameUpdate.getRevision() < game.getRevision()) {
 				throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
 						"invalid revision: " + gameUpdate.getRevision());
+			} else {
+				gameUpdate.setRevision(Manager.limitRevision(gameUpdate.getRevision(), game.getRevision()));
 			}
 
 			if (permissions != null) {
@@ -192,6 +197,8 @@ public class GameController {
 			gameUpdate.setServer(false);
 			gameUpdate.setServerPing(ping);
 			return gson.toJson(gameUpdate);
+		} catch (GameTooLargeException e) {
+			throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE, e.getMessage());
 		} catch (Exception e) {
 			if (!(e instanceof ResponseStatusException)) {
 				throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid game payload");

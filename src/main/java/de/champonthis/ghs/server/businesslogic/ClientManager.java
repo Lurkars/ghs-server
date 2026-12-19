@@ -1,11 +1,10 @@
 package de.champonthis.ghs.server.businesslogic;
 
-import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
 import java.io.Writer;
@@ -18,6 +17,7 @@ import java.net.SocketException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
@@ -41,6 +41,9 @@ import de.champonthis.ghs.server.util.GhsPaths;
 
 @Component
 public class ClientManager implements SmartInitializingSingleton {
+
+	private static final int CONNECT_TIMEOUT = 10_000;
+	private static final int READ_TIMEOUT = 30_000;
 
 	private final boolean lastestClientOnStartup;
 	private final boolean ssl;
@@ -78,10 +81,8 @@ public class ClientManager implements SmartInitializingSingleton {
 
 	public boolean installLatestClient() {
 		try {
-			HttpURLConnection connection = (HttpURLConnection) URI.create(
-					"https://api.github.com/repos/Lurkars/gloomhavensecretariat/releases/latest").toURL()
-					.openConnection();
-			connection.setRequestMethod("GET");
+			HttpURLConnection connection = open(
+					"https://api.github.com/repos/Lurkars/gloomhavensecretariat/releases/latest");
 			StringBuilder content = new StringBuilder();
 			try (BufferedReader in = new BufferedReader(new InputStreamReader(connection.getInputStream()))) {
 				String inputLine;
@@ -97,61 +98,10 @@ public class ClientManager implements SmartInitializingSingleton {
 
 			if (matcher.matches()) {
 				System.out.println("Download latest client from : " + matcher.group(1));
-				connection = (HttpURLConnection) URI.create(matcher.group(1)).toURL().openConnection();
-				connection.setRequestMethod("GET");
-				File outputPath = GhsPaths.clientFolder();
-				try (ZipInputStream zipIn = new ZipInputStream(connection.getInputStream())) {
-					ZipEntry entry = zipIn.getNextEntry();
-
-					// clear old files
-					if (outputPath.exists()) {
-						if (outputPath.isDirectory()) {
-							FileUtils.deleteDirectory(outputPath);
-						} else {
-							outputPath.delete();
-						}
-					}
-
-					outputPath.mkdirs();
-
-					// unzip
-					Path outputFolder = outputPath.toPath().toAbsolutePath().normalize();
-					while (entry != null) {
-						Path entryPath = outputFolder.resolve(entry.getName()).normalize();
-						if (!entryPath.startsWith(outputFolder)) {
-							throw new IOException("Invalid zip entry: " + entry.getName());
-						}
-						String filePath = entryPath.toString();
-						if (!entry.isDirectory()) {
-							entryPath.getParent().toFile().mkdirs();
-							try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(filePath))) {
-								byte[] bytesIn = new byte[4096];
-								int read = 0;
-								while ((read = zipIn.read(bytesIn)) != -1) {
-									bos.write(bytesIn, 0, read);
-								}
-							}
-						} else {
-							// if the entry is a directory, make the directory
-							File dir = new File(filePath);
-							dir.mkdirs();
-						}
-						zipIn.closeEntry();
-						entry = zipIn.getNextEntry();
-					}
+				connection = open(matcher.group(1));
+				try (InputStream zip = connection.getInputStream()) {
+					installClient(zip, GhsPaths.clientFolder());
 				}
-
-				if (!defaultClientSettings) {
-					File defaultSettingsFile = new File(GhsPaths.ghsFolder(), "ghs-settings-default.json");
-
-					if (defaultSettingsFile.exists() && defaultSettingsFile.isFile()) {
-						Files.copy(defaultSettingsFile.toPath(),
-								new File(outputPath.getAbsolutePath()
-										+ File.separator + "ghs-settings-default.json")
-										.toPath());
-					}
-				}
-
 				System.out.println("Latest client installed!");
 				return true;
 			}
@@ -160,6 +110,61 @@ public class ClientManager implements SmartInitializingSingleton {
 		}
 
 		return false;
+	}
+
+	void installClient(InputStream zip, File outputPath) throws IOException {
+		File download = new File(outputPath.getParentFile(), outputPath.getName() + ".download");
+		delete(download);
+		try {
+			download.mkdirs();
+			Path outputFolder = download.toPath().toAbsolutePath().normalize();
+			try (ZipInputStream zipIn = new ZipInputStream(zip)) {
+				ZipEntry entry = zipIn.getNextEntry();
+				while (entry != null) {
+					Path entryPath = outputFolder.resolve(entry.getName()).normalize();
+					if (!entryPath.startsWith(outputFolder)) {
+						throw new IOException("Invalid zip entry: " + entry.getName());
+					}
+					if (entry.isDirectory()) {
+						entryPath.toFile().mkdirs();
+					} else {
+						entryPath.getParent().toFile().mkdirs();
+						Files.copy(zipIn, entryPath);
+					}
+					zipIn.closeEntry();
+					entry = zipIn.getNextEntry();
+				}
+			}
+
+			if (!defaultClientSettings) {
+				File defaultSettingsFile = new File(GhsPaths.ghsFolder(), "ghs-settings-default.json");
+				if (defaultSettingsFile.exists() && defaultSettingsFile.isFile()) {
+					Files.copy(defaultSettingsFile.toPath(), new File(download, "ghs-settings-default.json").toPath(),
+							StandardCopyOption.REPLACE_EXISTING);
+				}
+			}
+
+			delete(outputPath);
+			Files.move(download.toPath(), outputPath.toPath());
+		} finally {
+			delete(download);
+		}
+	}
+
+	private static void delete(File file) throws IOException {
+		if (file.isDirectory()) {
+			FileUtils.deleteDirectory(file);
+		} else if (file.exists()) {
+			Files.delete(file.toPath());
+		}
+	}
+
+	private static HttpURLConnection open(String url) throws IOException {
+		HttpURLConnection connection = (HttpURLConnection) URI.create(url).toURL().openConnection();
+		connection.setRequestMethod("GET");
+		connection.setConnectTimeout(CONNECT_TIMEOUT);
+		connection.setReadTimeout(READ_TIMEOUT);
+		return connection;
 	}
 
 	public void setupDefaultClientSettings() throws IOException {
@@ -188,8 +193,7 @@ public class ClientManager implements SmartInitializingSingleton {
 
 	public boolean checkClientRunning(String host) {
 		try {
-			HttpURLConnection connection = (HttpURLConnection) URI.create(getClientUrl(host)).toURL().openConnection();
-			connection.setRequestMethod("GET");
+			HttpURLConnection connection = open(getClientUrl(host));
 			connection.connect();
 			int responseCode = connection.getResponseCode();
 			connection.disconnect();
@@ -203,9 +207,7 @@ public class ClientManager implements SmartInitializingSingleton {
 
 	public boolean checkClientRunningHttpOnly(String host) {
 		try {
-			HttpURLConnection connection = (HttpURLConnection) URI.create(getClientUrl(host, true)).toURL()
-					.openConnection();
-			connection.setRequestMethod("GET");
+			HttpURLConnection connection = open(getClientUrl(host, true));
 			connection.connect();
 			int responseCode = connection.getResponseCode();
 			connection.disconnect();

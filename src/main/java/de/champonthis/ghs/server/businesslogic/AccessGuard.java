@@ -1,5 +1,8 @@
 package de.champonthis.ghs.server.businesslogic;
 
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -55,23 +58,41 @@ public class AccessGuard implements DisposableBean {
 		if (limit <= 0) {
 			return false;
 		}
-		Attempts value = attempts.get(address);
+		Attempts value = attempts.get(key(address));
 		return value != null && !expired(value, System.currentTimeMillis()) && value.count >= limit;
 	}
 
 	/**
-	 * Counts an attempt with an unknown game code (invalid or new game).
+	 * Counts an attempt with an unknown game code (invalid or new game), false if
+	 * it is over the limit. Counted atomically, so concurrent attempts cannot all
+	 * pass an earlier check.
 	 */
-	public void attempt(String address) {
+	public boolean attempt(String address) {
 		if (limit <= 0) {
-			return;
+			return true;
 		}
 		long now = System.currentTimeMillis();
-		attempts.compute(address, (key, value) -> {
+		return attempts.compute(key(address), (key, value) -> {
 			Attempts result = value == null || expired(value, now) ? new Attempts(now) : value;
 			result.count++;
 			return result;
-		});
+		}).count <= limit;
+	}
+
+	// IPv6 clients usually get a whole /64 network, its addresses count together
+	public static String key(String address) {
+		// only literal addresses, InetAddress would resolve host names
+		if (address == null || !address.contains(":") || !address.matches("[0-9a-fA-F:.]+")) {
+			return address;
+		}
+		try {
+			byte[] bytes = InetAddress.getByName(address).getAddress();
+			return bytes.length == 16
+					? InetAddress.getByAddress(Arrays.copyOf(Arrays.copyOf(bytes, 8), 16)).getHostAddress() + "/64"
+					: address;
+		} catch (UnknownHostException e) {
+			return address;
+		}
 	}
 
 	/**
@@ -82,8 +103,12 @@ public class AccessGuard implements DisposableBean {
 		if (delayMillis == 0) {
 			runnable.run();
 		} else {
-			scheduler.schedule(runnable, delayMillis, TimeUnit.MILLISECONDS);
+			schedule(runnable, delayMillis);
 		}
+	}
+
+	public void schedule(Runnable runnable, long delayMillis) {
+		scheduler.schedule(runnable, delayMillis, TimeUnit.MILLISECONDS);
 	}
 
 	private void removeExpired() {

@@ -6,4 +6,6 @@ import de.champonthis.ghs.server.entity.GameCode;
 
 public interface GameCodeRepository extends JpaRepository<GameCode, String> {
 
+	long countByGameId(Long gameId);
+
 }

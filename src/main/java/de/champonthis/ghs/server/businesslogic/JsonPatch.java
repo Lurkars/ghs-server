@@ -22,12 +22,19 @@ public final class JsonPatch {
 		}
 	}
 
+	// far more than a change of a client needs, clients send larger changes as whole game
+	public static final int MAX_OPERATIONS = 10000;
+
 	private JsonPatch() {
 	}
 
 	public static JsonElement apply(JsonElement document, JsonArray patch) throws JsonPatchException {
+		return applyInPlace(document.deepCopy(), patch);
+	}
+
+	public static JsonElement applyInPlace(JsonElement document, JsonArray patch) throws JsonPatchException {
 		JsonObject root = new JsonObject();
-		root.add("root", document.deepCopy());
+		root.add("root", document);
 		for (JsonElement element : patch) {
 			if (!element.isJsonObject()) {
 				throw new JsonPatchException("invalid operation");
@@ -78,15 +85,7 @@ public final class JsonPatch {
 							throw new JsonPatchException("test failed: " + path);
 						}
 					}
-					case "add" -> {
-						// JsonArray has no insert, so the entries after the index are moved
-						List<JsonElement> tail = new ArrayList<>();
-						while (array.size() > index) {
-							tail.add(array.remove(index));
-						}
-						array.add(value.deepCopy());
-						tail.forEach(array::add);
-					}
+					case "add" -> array.asList().add(index, value.deepCopy());
 					case "replace" -> {
 						if (!exists) {
 							throw new JsonPatchException("path not found: " + path);

@@ -1,6 +1,7 @@
 package de.champonthis.ghs.server.socket;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.LinkedList;
 import java.util.List;
@@ -28,6 +29,7 @@ import de.champonthis.ghs.server.businesslogic.AccessGuard;
 import de.champonthis.ghs.server.businesslogic.JsonPatch;
 import de.champonthis.ghs.server.businesslogic.JsonPatch.JsonPatchException;
 import de.champonthis.ghs.server.businesslogic.Manager;
+import de.champonthis.ghs.server.businesslogic.Manager.GameTooLargeException;
 import de.champonthis.ghs.server.businesslogic.PermissionChecks;
 import de.champonthis.ghs.server.entity.GameCode;
 import de.champonthis.ghs.server.model.GameModel;
@@ -53,12 +55,18 @@ public class MessageHandler extends TextWebSocketHandler {
 	private final boolean isPublic;
 	private final boolean debug;
 	private final Integer ping;
+	private final int maxGameCodes;
+	private final int maxConnections;
+	private final long joinTimeout;
 
 	public MessageHandler(
 			@Value("${build.version}") String buildVersion,
 			@Value("${ghs-server.public:false}") boolean isPublic,
 			@Value("${ghs-server.debug:false}") boolean debug,
 			@Value("${ghs-server.ping:}") Integer ping,
+			@Value("${ghs-server.maxGameCodes:20}") int maxGameCodes,
+			@Value("${ghs-server.maxConnections:50}") int maxConnections,
+			@Value("${ghs-server.joinTimeout:30}") int joinTimeout,
 			Manager manager,
 			AccessGuard accessGuard,
 			Gson gson) {
@@ -69,12 +77,37 @@ public class MessageHandler extends TextWebSocketHandler {
 		this.isPublic = isPublic;
 		this.debug = debug;
 		this.ping = ping;
+		this.maxGameCodes = maxGameCodes;
+		this.maxConnections = maxConnections;
+		this.joinTimeout = joinTimeout * 1000L;
 	}
 
 	@Override
 	public void afterConnectionEstablished(WebSocketSession session) throws Exception {
 		super.afterConnectionEstablished(session);
-		webSocketSessions.add(new WebSocketSessionContainer(-1, session));
+		InetSocketAddress remote = session.getRemoteAddress();
+		InetAddress inetAddress = remote != null ? remote.getAddress() : null;
+		String address = AccessGuard.key(address(session));
+		// reverse proxies and local networks connect many clients with one address
+		boolean limited = maxConnections > 0 && inetAddress != null && !inetAddress.isLoopbackAddress()
+				&& !inetAddress.isSiteLocalAddress() && !inetAddress.isLinkLocalAddress();
+		if (limited && webSocketSessions.stream()
+				.filter(container -> address.equals(container.getAddress())).count() >= maxConnections) {
+			session.close(CloseStatus.POLICY_VIOLATION);
+			return;
+		}
+		WebSocketSessionContainer container = new WebSocketSessionContainer(-1, session, address,
+				Math.max(16 * 1024 * 1024, 2L * manager.getMaxMessageSize()));
+		webSocketSessions.add(container);
+		closeWithoutGame(container);
+	}
+
+	private void closeWithoutGame(WebSocketSessionContainer container) {
+		accessGuard.schedule(() -> {
+			if (container.getGameId() == -1 && container.getSession().isOpen()) {
+				container.close(CloseStatus.POLICY_VIOLATION);
+			}
+		}, joinTimeout);
 	}
 
 	@Override
@@ -116,11 +149,12 @@ public class MessageHandler extends TextWebSocketHandler {
 		super.handleMessage(session, message);
 		if (message instanceof TextMessage textMessage) {
 			WebSocketSessionContainer container = findContainer(session);
-			if (container != null && container.isRejected()) {
+			if (container == null || container.isRejected()) {
 				return;
 			}
+			String payload = textMessage.getPayload();
 			try {
-				JsonObject messageObject = JsonParser.parseString(textMessage.getPayload()).getAsJsonObject();
+				JsonObject messageObject = JsonParser.parseString(payload).getAsJsonObject();
 
 				if (messageObject.get("code") == null || messageObject.get("code").isJsonNull()) {
 					sendError(session, "'code' missing");
@@ -146,13 +180,20 @@ public class MessageHandler extends TextWebSocketHandler {
 					reject(session, container, "Too many invalid game codes, try again later");
 				}
 
-				GameCode gameCodeEntity = manager.getGameCode(gameCode);
-				Long gameId = gameCodeEntity != null ? gameCodeEntity.getGameId() : null;
-				Permissions permissions = manager.getPermissions(gameCodeEntity);
+				// looked up once per session, changed permission codes update their sessions
+				Long gameId = joined && container.getGameId() != -1 ? container.getGameId() : null;
+				Permissions permissions = gameId != null ? manager.getPermissions(container.getPermissions()) : null;
+				if (gameId == null) {
+					GameCode gameCodeEntity = manager.getGameCode(gameCode);
+					gameId = gameCodeEntity != null ? gameCodeEntity.getGameId() : null;
+					permissions = manager.getPermissions(gameCodeEntity);
+				}
 
 				if (gameId == null) {
 					// if first game code or public create new game for game code, only clients joining a game create it
-					accessGuard.attempt(address);
+					if (!accessGuard.attempt(address)) {
+						reject(session, container, "Too many invalid game codes, try again later");
+					}
 					if (type == MessageType.REQUEST_GAME && (manager.countGameCodes() == 0 || isPublic)) {
 						GameModel game = new GameModel();
 						if (messageObject.get("payload") != null && !messageObject.get("payload").isJsonNull()) {
@@ -169,16 +210,23 @@ public class MessageHandler extends TextWebSocketHandler {
 					}
 				}
 
-				if (container != null && !joined) {
-					container.setGameCode(gameCode);
-				}
-
 				synchronized (manager.gameLock(gameId)) {
+					if (container != null && !joined) {
+						// read again under the lock of permission updates, which update the sessions of the code
+						permissions = manager.getPermissionsByGameCode(gameCode);
+						container.setGameCode(gameCode);
+						container.setPermissions(permissions != null ? gson.toJson(permissions) : null);
+					}
 					handleGameMessage(session, messageObject, type, gameCode, gameId, permissions);
 				}
 			} catch (Exception e) {
 				if (!(e instanceof SendErrorException)) {
-					sendError(session, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(), false);
+					// exception messages can contain internals (queries, paths, parts of the message)
+					sendError(session, e instanceof GameTooLargeException ? e.getMessage()
+							: e instanceof JsonParseException || e instanceof IllegalStateException
+									|| e instanceof UnsupportedOperationException
+									|| e instanceof IllegalArgumentException ? "invalid message" : "server error",
+							false);
 					if (debug) {
 						e.printStackTrace();
 					}
@@ -256,6 +304,8 @@ public class MessageHandler extends TextWebSocketHandler {
 					gameUpdate = game;
 				} else if (gameUpdate.getRevision() < game.getRevision()) {
 					sendError(session, "invalid revision");
+				} else {
+					gameUpdate.setRevision(Manager.limitRevision(gameUpdate.getRevision(), game.getRevision()));
 				}
 
 				if (permissions != null) {
@@ -284,6 +334,10 @@ public class MessageHandler extends TextWebSocketHandler {
 				if (messageObject.get("payload") == null || !messageObject.get("payload").isJsonArray()) {
 					sendError(session, "'payload' missing");
 				}
+				// an error instead of a rejection, the client would rebase and send the same patch again
+				if (messageObject.get("payload").getAsJsonArray().size() > JsonPatch.MAX_OPERATIONS) {
+					sendError(session, "too many patch operations");
+				}
 
 				String kind = messageObject.has("kind") && !messageObject.get("kind").isJsonNull()
 						? messageObject.get("kind").getAsString()
@@ -296,7 +350,7 @@ public class MessageHandler extends TextWebSocketHandler {
 				GameModel patched;
 				try {
 					patched = gson.fromJson(
-							JsonPatch.apply(gson.toJsonTree(game), messageObject.get("payload").getAsJsonArray()),
+							JsonPatch.applyInPlace(gson.toJsonTree(game), messageObject.get("payload").getAsJsonArray()),
 							GameModel.class);
 				} catch (JsonPatchException | JsonParseException e) {
 					sendRejected(session, game, server, seq, "conflict");
@@ -307,7 +361,7 @@ public class MessageHandler extends TextWebSocketHandler {
 				JsonElement gameRevision = messageObject.get("gameRevision");
 				if (gameRevision != null && gameRevision.isJsonPrimitive()
 						&& gameRevision.getAsJsonPrimitive().isNumber()) {
-					revision = Math.max(revision, gameRevision.getAsLong());
+					revision = Math.max(revision, Manager.limitRevision(gameRevision.getAsLong(), game.getRevision()));
 				}
 				if (!Manager.validRevision(revision)) {
 					sendError(session, "invalid revision");
@@ -327,7 +381,10 @@ public class MessageHandler extends TextWebSocketHandler {
 				if (permissions != null) {
 					String permissionError = PermissionChecks.check(permissions, game, patched, gson);
 					if (permissionError != null) {
-						sendRejected(session, game, server, seq, "permission");
+						// the checks adjust the given game, the rejection carries the stored one
+						GameModel stored = manager.getGame(gameId);
+						stored.setServerPing(ping);
+						sendRejected(session, stored, server, seq, "permission");
 						sendError(session, permissionError);
 					}
 				}
@@ -364,7 +421,11 @@ public class MessageHandler extends TextWebSocketHandler {
 				game.setServer(false);
 				manager.setGame(gameId, game);
 
-				broadcastGame(gameId, session, "game-update", game, null);
+				// clients only take revision and play time from game updates
+				GameModel update = new GameModel();
+				update.setRevision(game.getRevision());
+				update.setPlaySeconds(game.getPlaySeconds());
+				broadcastGame(gameId, session, "game-update", update, null);
 				break;
 			case PERMISSIONS:
 				if (permissions != null) {
@@ -391,9 +452,17 @@ public class MessageHandler extends TextWebSocketHandler {
 
 				Long permissionGameId = manager.getGameIdByGameCode(permissionGameCode);
 
+				// the answer tells that a code of another game exists, limited like guessing codes
+				if (permissionGameId != null && !permissionGameId.equals(gameId)
+						&& !accessGuard.attempt(address(session))) {
+					reject(session, findContainer(session), "Too many invalid game codes, try again later");
+				}
 				if (permissionGameId != null && !permissionGameId.equals(gameId)
 						|| permissionGameCode.equals(gameCode)) {
 					sendError(session, "'game code' already in use");
+				}
+				if (permissionGameId == null && manager.countGameCodes(gameId) >= maxGameCodes) {
+					sendError(session, "too many game codes");
 				}
 
 				if (permissionGameId != null
@@ -413,7 +482,10 @@ public class MessageHandler extends TextWebSocketHandler {
 					permissionPermissions.setMonster(new LinkedList<Identifier>());
 				}
 
-				manager.saveGameCode(permissionGameCode, gson.toJson(permissionPermissions), gameId);
+				String permissionsJson = gson.toJson(permissionPermissions);
+				manager.saveGameCode(permissionGameCode, permissionsJson, gameId);
+				webSocketSessions.stream().filter(container -> permissionGameCode.equals(container.getGameCode()))
+						.forEach(container -> container.setPermissions(permissionsJson));
 				break;
 			case REQUEST_GAME:
 				JsonObject gameResponse = new JsonObject();
@@ -542,14 +614,7 @@ public class MessageHandler extends TextWebSocketHandler {
 	}
 
 	private void send(WebSocketSessionContainer container, String message) {
-		try {
-			container.send(new TextMessage(message));
-		} catch (IOException | IllegalStateException e) {
-			// closed session, the others must still receive the message
-			if (debug) {
-				e.printStackTrace();
-			}
-		}
+		container.send(new TextMessage(message));
 	}
 
 	private void send(WebSocketSession session, TextMessage message) throws IOException {
@@ -614,7 +679,11 @@ public class MessageHandler extends TextWebSocketHandler {
 		accessGuard.delayed(() -> {
 			try {
 				sendError(session, message, false);
-				session.close(CloseStatus.POLICY_VIOLATION);
+				if (container != null) {
+					container.close(CloseStatus.POLICY_VIOLATION);
+				} else {
+					session.close(CloseStatus.POLICY_VIOLATION);
+				}
 			} catch (Exception e) {
 				if (debug) {
 					e.printStackTrace();

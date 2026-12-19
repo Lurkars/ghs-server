@@ -31,7 +31,7 @@ This will run a basic server for a single game code (e.g. for a group, you can s
    > ℹ️ **Notice**: Connecting from a different client running with HTTPS (like [gloomhaven-secretariat.de](https://gloomhaven-secretariat.de)) won't work! If you want the server to be accessbile from HTTPS, see [Enable SSL](#enable-ssl).
 
 All data is stored in `<your-home-folder>/.ghs` ([List of home-folders for different OS'](https://en.wikipedia.org/wiki/Home_directory#Default_home_directory_per_operating_system)).
-If you want to reset the server, just delete the `ghs.sqlite` database file in this directory.
+If you want to reset the server, stop it and delete the `ghs.sqlite*` database files in this directory.
 
 ## How to run (advanced)
 
@@ -84,6 +84,10 @@ A public server will accept any **Game Code** and create a game for it. The **Ga
 
 By default, HTTP requests to the REST API are limited to `10MB`. To change the limit, edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `ghs-server.maxRequestSize=<size>` (e.g. `20MB`, `-1` disables the limit). Larger requests are rejected. Request bodies are only read after the **Game Code** is checked. Backups are not limited, they are written to disk directly after the authorization. Websocket messages are not affected by this setting.
 
+Websocket messages and games are limited to `1MB`, change it with `ghs-server.maxMessageSize=<size>` (a buffer of this size is reserved for every connection). Each game can have up to `20` **Game Codes** (including permission codes), change it with `ghs-server.maxGameCodes=<count>`.
+
+Each address can open up to `50` websocket connections (`ghs-server.maxConnections=<count>`, `0` disables the limit), local and loopback addresses (e.g. of a reverse proxy) are not limited. Connections which do not send a valid **Game Code** within `30` seconds are closed (`ghs-server.joinTimeout=<seconds>`).
+
 ### Limit invalid Game Codes
 
 To protect **Game Codes** against guessing, each address can only use a limited number of unknown **Game Codes** (invalid codes and newly created games on a public server) within a time window, further attempts with a new **Game Code** are rejected until the window ends. Websocket connections already using a valid **Game Code** are not affected, all other requests of a blocked address are rejected, also with a valid **Game Code**. Invalid **Game Codes** on a websocket connection are answered with a delay and close the connection. Configure it in the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs`:
@@ -96,6 +100,8 @@ ghs-server.codeAttemptMinutes=10
 # delay of the answer for an invalid Game Code in milliseconds
 ghs-server.codeAttemptDelay=1000
 ```
+
+IPv6 addresses of the same `/64` network count as one address.
 
 If the server runs behind a reverse proxy, all requests share the address of the proxy. Add `server.forward-headers-strategy=native` to use the client address of the `X-Forwarded-For` header.
 
@@ -190,8 +196,8 @@ When you run the game for the first time, simply select a **Game Code** of your 
 
 ## Workarounds
 
-- The database is a simple `ghs.sqlite` file in the GHS server config folder `<your-home-folder>/.ghs`. You can manipulate the file directly with `Sqlite`. To reset the database, simply delete the `sqlite` file.
-- On startup, all **Game Codes** are written to syslog in clear text. (Can be disabled in the `application.properties` via `ghs-server.gameCodesDump=false`)
+- The database is a simple `ghs.sqlite` file (with the write-ahead log files `ghs.sqlite-wal` and `ghs.sqlite-shm`) in the GHS server config folder `<your-home-folder>/.ghs`. You can manipulate the file directly with `Sqlite`. To reset the database, stop the server and delete the `sqlite` files.
+- To write all **Game Codes** to syslog in clear text on startup, enable `ghs-server.gameCodesDump=true` in the `application.properties`.
 
 ## Privacy
 

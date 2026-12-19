@@ -63,8 +63,8 @@ public class GameBackupController {
 
 		if (authorizationHeader == null || !MessageDigest.isEqual(authorization.getBytes(StandardCharsets.UTF_8),
 				authorizationHeader.getBytes(StandardCharsets.UTF_8))) {
-			accessGuard.attempt(address);
-			throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+			throw new ResponseStatusException(
+					accessGuard.attempt(address) ? HttpStatus.FORBIDDEN : HttpStatus.TOO_MANY_REQUESTS);
 		}
 
 		Path file = backupFile(filename);

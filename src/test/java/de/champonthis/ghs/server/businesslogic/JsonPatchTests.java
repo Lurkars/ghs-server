@@ -52,6 +52,16 @@ class JsonPatchTests {
 	}
 
 	@Test
+	void changesTheDocumentInPlaceIfAsked() throws Exception {
+		JsonElement document = JsonParser.parseString(DOCUMENT);
+		JsonArray patch = JsonParser.parseString("[{\"op\": \"replace\", \"path\": \"/round\", \"value\": 2}]")
+				.getAsJsonArray();
+		JsonElement result = JsonPatch.applyInPlace(document, patch);
+		assertThat(result).isSameAs(document);
+		assertThat(document.getAsJsonObject().get("round").getAsInt()).isEqualTo(2);
+	}
+
+	@Test
 	void failsOnMissingPathsAndInvalidOperations() {
 		assertThatThrownBy(() -> apply("[{\"op\": \"replace\", \"path\": \"/missing\", \"value\": 1}]"))
 				.isInstanceOf(JsonPatchException.class);
@@ -66,4 +76,23 @@ class JsonPatchTests {
 		assertThatThrownBy(() -> apply("[{\"op\": \"replace\", \"path\": \"/round\"}]"))
 				.isInstanceOf(JsonPatchException.class);
 	}
+
+	@Test
+	void insertsIntoLargeArraysQuickly() throws Exception {
+		int count = 20000;
+		JsonArray patch = new JsonArray();
+		for (int i = 0; i < count; i++) {
+			patch.add(JsonParser.parseString("{\"op\": \"add\", \"path\": \"/items/0\", \"value\": " + i + "}"));
+		}
+		long start = System.nanoTime();
+		JsonElement result = JsonPatch.apply(JsonParser.parseString("{\"items\": [\"end\"]}"), patch);
+		assertThat(System.nanoTime() - start).isLessThan(5_000_000_000L);
+
+		JsonArray items = result.getAsJsonObject().getAsJsonArray("items");
+		assertThat(items.size()).isEqualTo(count + 1);
+		assertThat(items.get(0).getAsInt()).isEqualTo(count - 1);
+		assertThat(items.get(count - 1).getAsInt()).isZero();
+		assertThat(items.get(count).getAsString()).isEqualTo("end");
+	}
+
 }

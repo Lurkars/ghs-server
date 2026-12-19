@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpHeaders;
@@ -42,11 +43,15 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import de.champonthis.ghs.server.TestUtils.TestHandler;
+import de.champonthis.ghs.server.businesslogic.JsonPatch;
 import de.champonthis.ghs.server.businesslogic.Manager;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("test")
 class ServerTests {
+
+	@Autowired
+	private Manager manager;
 
 	@LocalServerPort
 	private int port;
@@ -1087,6 +1092,60 @@ class ServerTests {
 		restricted.session.close();
 	}
 
+	@Test
+	void joinedRestrictedCodeUsesChangedPermissions() throws Exception {
+		String restrictedCode = "restricted-changed-" + UUID.randomUUID();
+
+		TestHandler admin = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		admin.waitForType("game", defaultTimeout);
+		admin.waitForType("permissions", defaultTimeout);
+		sendRoundPermission(admin, restrictedCode, false);
+
+		TestHandler restricted = connectAndRequestGame(restrictedCode, wsClient, wsUrl);
+		JsonObject restrictedGame = restricted.waitForType("game", defaultTimeout);
+		assertThat(restrictedGame).isNotNull();
+		restricted.waitForType("permissions", defaultTimeout);
+		long revision = restrictedGame.getAsJsonObject("payload").get("revision").getAsLong();
+
+		JsonObject forbidden = restrictedGame.getAsJsonObject("payload").deepCopy();
+		forbidden.addProperty("revision", revision + 1);
+		forbidden.addProperty("round", 3);
+		sendGameUpdate(restricted.session, restrictedCode, forbidden);
+		JsonObject error = restricted.waitForType("error", shortTimeout);
+		assertThat(error).as("round is not allowed yet").isNotNull();
+		assertThat(error.get("message").getAsString()).contains("Permission");
+
+		// the session joined already, the changed permissions apply without reconnecting
+		sendRoundPermission(admin, restrictedCode, true);
+		JsonObject allowed = restrictedGame.getAsJsonObject("payload").deepCopy();
+		allowed.addProperty("revision", revision + 1);
+		allowed.addProperty("round", 3);
+		sendGameUpdate(restricted.session, restrictedCode, allowed);
+		assertThat(restricted.waitForType("error", shortTimeout)).as("round is allowed now").isNull();
+		assertRevisionViaRest(gameCode, revision + 1, restClient);
+
+		admin.session.close();
+		restricted.session.close();
+	}
+
+	private void sendRoundPermission(TestHandler admin, String restrictedCode, boolean round) throws Exception {
+		JsonObject permissions = new JsonObject();
+		permissions.addProperty("round", round);
+		for (String permission : List.of("scenario", "characters", "monsters", "elements", "lootDeck", "level",
+				"attackModifiers", "party")) {
+			permissions.addProperty(permission, false);
+		}
+		JsonObject permissionsPayload = new JsonObject();
+		permissionsPayload.addProperty("code", restrictedCode);
+		permissionsPayload.add("permissions", permissions);
+		JsonObject permMsg = new JsonObject();
+		permMsg.addProperty("type", "permissions");
+		permMsg.addProperty("code", gameCode);
+		permMsg.add("payload", permissionsPayload);
+		admin.session.sendMessage(new TextMessage(permMsg.toString()));
+		Thread.sleep(200);
+	}
+
 	/**
 	 * POST /game?silent=true must persist the update but must NOT push a "game"
 	 * broadcast to connected WebSocket clients.
@@ -1812,5 +1871,192 @@ class ServerTests {
 		ResponseEntity<String> resp = restGet(restClient, "/game", headers);
 		assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
 		return JsonParser.parseString(resp.getBody()).getAsJsonObject();
+	}
+
+	@Test
+	void revisionJumpIsLimited() throws Exception {
+		TestHandler handler = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject game = handler.waitForType("game", defaultTimeout);
+		long revision = game.getAsJsonObject("payload").get("revision").getAsLong();
+
+		JsonObject payload = game.getAsJsonObject("payload").deepCopy();
+		payload.addProperty("revision", Manager.MAX_REVISION);
+		sendGameUpdate(handler.session, gameCode, payload);
+		Thread.sleep(200);
+		revision += Manager.MAX_REVISION_STEP;
+		assertRevisionViaRest(gameCode, revision, restClient);
+
+		JsonObject message = new JsonObject();
+		message.addProperty("type", "game-patch");
+		message.addProperty("code", gameCode);
+		message.addProperty("seq", 1);
+		message.addProperty("gameRevision", Manager.MAX_REVISION);
+		message.add("payload", patch("[{\"op\": \"replace\", \"path\": \"/round\", \"value\": 2}]"));
+		handler.session.sendMessage(new TextMessage(message.toString()));
+		revision += Manager.MAX_REVISION_STEP;
+		assertThat(handler.waitForType("game-patch-ack", defaultTimeout).get("revision").getAsLong())
+				.isEqualTo(revision);
+
+		handler.session.close();
+	}
+
+	@Test
+	void tooManyPatchOperationsAreAnError() throws Exception {
+		TestHandler handler = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject game = handler.waitForType("game", defaultTimeout);
+		long revision = game.getAsJsonObject("payload").get("revision").getAsLong();
+		int round = game.getAsJsonObject("payload").get("round").getAsInt();
+
+		JsonArray operations = new JsonArray();
+		for (int i = 0; i <= JsonPatch.MAX_OPERATIONS; i++) {
+			operations.add(patch("[{\"op\": \"test\", \"path\": \"/round\", \"value\": " + round + "}]").get(0));
+		}
+		sendGamePatch(handler.session, gameCode, operations, 1, "game");
+
+		JsonObject error = handler.waitForType("error", defaultTimeout);
+		assertThat(error.get("message").getAsString()).isEqualTo("too many patch operations");
+		assertThat(handler.waitForType("game", shortTimeout)).isNull();
+		assertRevisionViaRest(gameCode, revision, restClient);
+
+		handler.session.close();
+	}
+
+	@Test
+	void permissionRejectionCarriesTheStoredGame() throws Exception {
+		String restrictedCode = "restricted-reject-" + UUID.randomUUID();
+
+		TestHandler admin = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject gameMsg = admin.waitForType("game", defaultTimeout);
+		JsonObject adminPayload = gameMsg.getAsJsonObject("payload").deepCopy();
+		long revision = adminPayload.get("revision").getAsLong();
+		adminPayload.getAsJsonArray("characters").add(buildMinimalCharacter());
+		adminPayload.addProperty("revision", revision + 1);
+		sendGameUpdate(admin.session, gameCode, adminPayload);
+		Thread.sleep(200);
+
+		JsonObject permissions = new JsonObject();
+		permissions.addProperty("round", true);
+		JsonObject permissionsPayload = new JsonObject();
+		permissionsPayload.addProperty("code", restrictedCode);
+		permissionsPayload.add("permissions", permissions);
+		JsonObject permMsg = new JsonObject();
+		permMsg.addProperty("type", "permissions");
+		permMsg.addProperty("code", gameCode);
+		permMsg.add("payload", permissionsPayload);
+		admin.session.sendMessage(new TextMessage(permMsg.toString()));
+		Thread.sleep(200);
+
+		TestHandler restricted = connectAndRequestGame(restrictedCode, wsClient, wsUrl);
+		restricted.waitForType("game", defaultTimeout);
+		sendGamePatch(restricted.session, restrictedCode,
+				patch("[{\"op\": \"replace\", \"path\": \"/characters/0/off\", \"value\": true},"
+						+ " {\"op\": \"replace\", \"path\": \"/characters/0/health\", \"value\": 1}]"),
+				1, "game");
+
+		JsonObject rejected = restricted.waitForType("game", defaultTimeout);
+		assertThat(rejected.get("rejected").getAsBoolean()).isTrue();
+		assertThat(rejected.get("reason").getAsString()).isEqualTo("permission");
+		JsonObject character = rejected.getAsJsonObject("payload").getAsJsonArray("characters").get(0)
+				.getAsJsonObject();
+		assertThat(character.get("off").getAsBoolean()).isFalse();
+		assertThat(character.get("health").getAsInt()).isEqualTo(10);
+		assertThat(restricted.waitForType("error", defaultTimeout).get("message").getAsString())
+				.isEqualTo("Permission(s) missing: characters");
+		assertRevisionViaRest(gameCode, revision + 1, restClient);
+
+		admin.session.close();
+		restricted.session.close();
+	}
+
+	@Test
+	void changedPermissionsApplyToConnectedSessions() throws Exception {
+		String restrictedCode = "restricted-update-" + UUID.randomUUID();
+		TestHandler admin = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject adminPayload = admin.waitForType("game", defaultTimeout).getAsJsonObject("payload").deepCopy();
+		long revision = adminPayload.get("revision").getAsLong();
+		adminPayload.getAsJsonArray("characters").add(buildMinimalCharacter());
+		adminPayload.addProperty("revision", revision + 1);
+		sendGameUpdate(admin.session, gameCode, adminPayload);
+		Thread.sleep(200);
+		createRestrictedCode(admin, restrictedCode, false);
+
+		TestHandler restricted = connectAndRequestGame(restrictedCode, wsClient, wsUrl);
+		restricted.waitForType("game", defaultTimeout);
+		JsonArray damage = patch("[{\"op\": \"replace\", \"path\": \"/characters/0/health\", \"value\": 1}]");
+		sendGamePatch(restricted.session, restrictedCode, damage, 1, "game");
+		assertThat(restricted.waitForType("error", defaultTimeout).get("message").getAsString())
+				.isEqualTo("Permission(s) missing: characters");
+
+		JsonObject permissions = new JsonObject();
+		permissions.addProperty("characters", true);
+		JsonObject permissionsPayload = new JsonObject();
+		permissionsPayload.addProperty("code", restrictedCode);
+		permissionsPayload.add("permissions", permissions);
+		JsonObject permMsg = new JsonObject();
+		permMsg.addProperty("type", "permissions");
+		permMsg.addProperty("code", gameCode);
+		permMsg.add("payload", permissionsPayload);
+		admin.session.sendMessage(new TextMessage(permMsg.toString()));
+		Thread.sleep(200);
+
+		sendGamePatch(restricted.session, restrictedCode, damage, 2, "game");
+		assertThat(restricted.waitForType("game-patch-ack", defaultTimeout)).isNotNull();
+
+		admin.session.close();
+		restricted.session.close();
+	}
+
+	@Test
+	void gameCodesPerGameAreLimited() throws Exception {
+		TestHandler admin = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		admin.waitForType("game", defaultTimeout);
+		long gameId = manager.getGameIdByGameCode(gameCode);
+		for (int i = 1; i < 20; i++) {
+			manager.saveGameCode(gameCode + "-" + i, "{}", gameId);
+		}
+
+		createRestrictedCode(admin, gameCode + "-new", false);
+		assertThat(admin.waitForType("error", defaultTimeout).get("message").getAsString())
+				.isEqualTo("too many game codes");
+		assertThat(manager.getGameIdByGameCode(gameCode + "-new")).isNull();
+
+		admin.session.close();
+	}
+
+	@Test
+	void gameUpdatesOnlyTakeThePlayTime() throws Exception {
+		TestHandler clientA = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject game = clientA.waitForType("game", defaultTimeout).getAsJsonObject("payload");
+		TestHandler clientB = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		clientB.waitForType("game", defaultTimeout);
+
+		JsonObject payload = new JsonObject();
+		payload.addProperty("revision", game.get("revision").getAsLong());
+		payload.addProperty("playSeconds", 42);
+		JsonObject msg = new JsonObject();
+		msg.addProperty("type", "game-update");
+		msg.addProperty("code", gameCode);
+		msg.add("payload", payload);
+		clientA.session.sendMessage(new TextMessage(msg.toString()));
+
+		JsonObject update = clientB.waitForType("game-update", defaultTimeout).getAsJsonObject("payload");
+		assertThat(update.get("revision").getAsLong()).isEqualTo(game.get("revision").getAsLong());
+		assertThat(update.get("playSeconds").getAsLong()).isEqualTo(42);
+		assertThat(manager.getGame(manager.getGameIdByGameCode(gameCode)).getPlaySeconds()).isEqualTo(42);
+
+		clientA.session.close();
+		clientB.session.close();
+	}
+
+	@Test
+	void invalidMessagesGetAGenericError() throws Exception {
+		TestHandler handler = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		handler.waitForType("game", defaultTimeout);
+
+		handler.session.sendMessage(new TextMessage("[\"secret\"]"));
+		assertThat(handler.waitForType("error", defaultTimeout).get("message").getAsString())
+				.isEqualTo("invalid message");
+
+		handler.session.close();
 	}
 }
