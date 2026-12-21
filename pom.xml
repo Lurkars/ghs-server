@@ -13,7 +13,7 @@
 		<image.name>gloomhavensecretariat/ghs-server</image.name>
 		<jib-maven-plugin.version>3.5.3</jib-maven-plugin.version>
 		<tomcat.version>11.0.29</tomcat.version>
-		<revision>1.5.1</revision>
+		<revision>1.7.0</revision>
 
 		<test.groups></test.groups>
 		<test.excludedGroups>performance</test.excludedGroups>
@@ -22,7 +22,7 @@
 	<parent>
 		<groupId>org.springframework.boot</groupId>
 		<artifactId>spring-boot-starter-parent</artifactId>
-		<version>4.2.0</version>
+		<version>4.2.1</version>
 		<relativePath />
 	</parent>
 
