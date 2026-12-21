@@ -11,7 +11,7 @@
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 		<java.version>17</java.version>
 		<image.name>gloomhavensecretariat/ghs-server</image.name>
-		<jib-maven-plugin.version>3.5.3</jib-maven-plugin.version>
+		<jib-maven-plugin.version>3.5.4</jib-maven-plugin.version>
 		<tomcat.version>11.0.29</tomcat.version>
 		<revision>1.7.0</revision>
 
