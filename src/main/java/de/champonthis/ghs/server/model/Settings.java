@@ -211,8 +211,6 @@ public class Settings {
 	@Required
 	private boolean removeUnusedMonster = false;
 	@Required
-	private boolean scenarioNumberInput = false;
-	@Required
 	private boolean scenarioRewards = true;
 	@Required
 	private boolean scenarioRooms = true;
